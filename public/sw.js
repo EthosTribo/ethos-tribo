@@ -1,6 +1,12 @@
-const CACHE = 'ethos-tribo-v1'
+const CACHE = 'ethos-tribo-v3'
 self.addEventListener('install', event => {
-  event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(['/','/manifest.webmanifest','/icon.svg'])))
+  event.waitUntil(caches.open(CACHE).then(cache => cache.addAll([
+    '/',
+    '/manifest.webmanifest',
+    '/icon-192x192.png',
+    '/icon-512x512.png',
+    '/apple-touch-icon-180x180.png'
+  ])))
   self.skipWaiting()
 })
 self.addEventListener('activate', event => {

@@ -34,14 +34,24 @@ export function modalityDistance(left, right) {
   return previous[right.length]
 }
 
-export function withCounts(occurrence, registrations, personId = null) {
+export function withCounts(occurrence, registrations, personId = null, reservations = [], proofs = []) {
   const currentRegistrations = registrations.filter(registration => registration.occurrence_id === occurrence.id)
+  const registrationIds = new Set(currentRegistrations.map(registration => registration.id))
   const own = currentRegistrations.find(registration => registration.person_id === personId)
+  const confirmedCount = currentRegistrations.filter(registration => registration.situation === 'confirmed').length
+  const reservedCount = reservations.filter(reservation =>
+    reservation.occurrence_id === occurrence.id && new Date(reservation.expires_at).getTime() > Date.now()
+  ).length
   return {
     ...occurrence,
-    confirmed_count: currentRegistrations.filter(registration => registration.situation === 'confirmed').length,
+    confirmed_count: confirmedCount,
     waiting_count: currentRegistrations.filter(registration => registration.situation === 'waitlist').length,
     paid_count: currentRegistrations.filter(registration => registration.situation === 'confirmed' && registration.payment === 'paid').length,
+    awaiting_payment_count: proofs.filter(proof => registrationIds.has(proof.registration_id) && proof.status === 'pending').length,
+    reserved_count: reservedCount,
+    available_count: Number.isInteger(occurrence.seats)
+      ? Math.max(0, occurrence.seats - confirmedCount - reservedCount)
+      : undefined,
     my_situation: own?.situation,
     my_wait_position: own?.wait_position,
     my_payment: own?.payment,

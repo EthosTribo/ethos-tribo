@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { randomInt, randomUUID } from 'node:crypto'
 
 const occurrenceId = '00000000-0000-4000-8000-000000000001'
 const resourceId = '00000000-0000-4000-8000-000000000002'
@@ -7,6 +7,7 @@ const testSessionCookies = []
 
 const routes = [
   ['GET', '/api/health'],
+  ['GET', '/api/terms/current'],
   ['GET', '/api/me'],
   ['POST', '/api/signup', {}],
   ['POST', '/api/login', { phone: '00000000000', pin: '000000' }],
@@ -151,6 +152,31 @@ async function requestXlsx(baseUrl, path, cookie) {
   return { ok: true, requestId }
 }
 
+async function checkTermsPage(baseUrl) {
+  const path = '/termos'
+  const headers = { Accept: 'text/html' }
+  if (process.env.VERCEL_AUTOMATION_BYPASS_SECRET) {
+    headers['x-vercel-protection-bypass'] = process.env.VERCEL_AUTOMATION_BYPASS_SECRET
+  }
+  let response
+  try {
+    response = await fetch(new URL(path, baseUrl), {
+      headers,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(15000)
+    })
+  } catch {
+    return { ok: false, message: `GET ${path}: conexão falhou` }
+  }
+  const contentType = response.headers.get('content-type') || ''
+  const html = await response.text()
+  if (response.status >= 500 || response.status !== 200 ||
+      !/^text\/html(?:\s*;|$)/i.test(contentType) || !html.includes('id="root"')) {
+    return { ok: false, message: `GET ${path}: HTTP ${response.status}, página pública inválida (${contentType || 'sem content-type'})` }
+  }
+  return { ok: true, message: `GET ${path}: HTTP 200, página SPA pública` }
+}
+
 async function checkRoute(baseUrl, [method, path, body], expectedRoute404 = false, expectedMethodNotAllowed = false) {
   const result = await request(baseUrl, method, path, body)
   if (!result.ok) return result
@@ -223,10 +249,25 @@ async function credentialedFlow(baseUrl) {
     return 1
   }
 
-  const personLogin = requireStatus(
+  const missingConsentLogin = requireStatus(
     await request(baseUrl, 'POST', '/api/login', {
       phone: process.env.SMOKE_PERSON_PHONE,
       pin: process.env.SMOKE_PERSON_PIN
+    }),
+    [422],
+    'Login de participante sem aceite'
+  )
+  if (missingConsentLogin.payload?.error?.code !== 'CONSENT_REQUIRED' ||
+      missingConsentLogin.response.headers.get('set-cookie')) {
+    throw new Error('Login sem consentimentos: esperado CONSENT_REQUIRED e nenhuma sessão.')
+  }
+
+  const personLogin = requireStatus(
+    await request(baseUrl, 'POST', '/api/login', {
+      phone: process.env.SMOKE_PERSON_PHONE,
+      pin: process.env.SMOKE_PERSON_PIN,
+      termsAccepted: true,
+      imageAuthorization: true
     }),
     [200],
     'Login de participante'
@@ -247,6 +288,63 @@ async function credentialedFlow(baseUrl) {
   const organizerCookie = sessionCookie(organizerLogin.response)
   if (!organizerCookie) throw new Error('Login de organizador: cookie de sessão não retornado.')
   console.log('PASS POST /api/organizer/login: credenciais de teste autenticadas')
+
+  const signupPhone = `55${randomInt(1000000000, 10000000000)}`
+  const signup = requireStatus(
+    await request(baseUrl, 'POST', '/api/signup', {
+      name: 'Smoke consent test',
+      phone: signupPhone,
+      pin: '123456',
+      termsAccepted: true,
+      imageAuthorization: true
+    }),
+    [201],
+    'Cadastro de participante com consentimentos'
+  )
+  const signupPersonId = signup.payload?.user?.id
+  const signupCookie = sessionCookie(signup.response)
+  if (!signupPersonId) throw new Error('Cadastro com consentimentos: pessoa de teste não retornada.')
+  let signupLoginCookie = null
+  try {
+    if (!signupCookie) throw new Error('Cadastro com consentimentos: sessão de teste não retornada.')
+    const loginWithoutConsent = requireStatus(
+      await request(baseUrl, 'POST', '/api/login', { phone: signupPhone, pin: '123456' }),
+      [422],
+      'Login de participante de teste sem consentimento'
+    )
+    if (loginWithoutConsent.payload?.error?.code !== 'CONSENT_REQUIRED') {
+      throw new Error('Login sem consentimento: esperado CONSENT_REQUIRED.')
+    }
+    const signupLogin = requireStatus(
+      await request(baseUrl, 'POST', '/api/login', {
+        phone: signupPhone,
+        pin: '123456',
+        termsAccepted: true,
+        imageAuthorization: true
+      }),
+      [200],
+      'Login de participante cadastrado no teste'
+    )
+    signupLoginCookie = sessionCookie(signupLogin.response)
+    if (!signupLoginCookie) throw new Error('Login de teste: cookie de sessão não retornado.')
+    console.log('PASS consentimentos: cadastro novo e aceite renovado no login')
+  } finally {
+    let cleanupError = null
+    for (const cookie of [signupLoginCookie, signupCookie].filter(Boolean)) {
+      const logout = await request(baseUrl, 'POST', '/api/logout', {}, cookie)
+      if (!logout.ok || logout.status !== 200) {
+        cleanupError ||= new Error(`Encerramento da sessão de consentimento: ${logout.message || `HTTP ${logout.status}`}`)
+      } else {
+        const cookieIndex = testSessionCookies.indexOf(cookie)
+        if (cookieIndex >= 0) testSessionCookies.splice(cookieIndex, 1)
+      }
+    }
+    const removal = await request(baseUrl, 'DELETE', `/api/admin/people/${signupPersonId}`, undefined, organizerCookie)
+    if (!removal.ok || removal.status !== 200) {
+      cleanupError ||= new Error(`Remoção do participante temporário de consentimento: ${removal.message || `HTTP ${removal.status}`}`)
+    }
+    if (cleanupError) throw cleanupError
+  }
 
   const occurrencePath = `/api/occurrences/${process.env.SMOKE_OCCURRENCE_ID}`
   const initialDetail = requireStatus(
@@ -562,10 +660,37 @@ async function main() {
   }
 
   let routeFailures = 0
+  let routeChecks = 0
   for (const route of routes) {
+    routeChecks++
     const result = await checkRoute(baseUrl, route)
     console.log(`${result.ok ? 'PASS' : 'FAIL'} ${result.message}`)
     if (!result.ok) routeFailures++
+  }
+
+  const terms = await request(baseUrl, 'GET', '/api/terms/current')
+  routeChecks++
+  const termsOk = terms.ok && terms.status === 200 &&
+    typeof terms.payload?.terms?.version === 'string' &&
+    typeof terms.payload?.terms?.terms_text === 'string' &&
+    typeof terms.payload?.terms?.image_terms_text === 'string'
+  console.log(`${termsOk ? 'PASS' : 'FAIL'} GET termos vigentes: ${terms.status || 'sem resposta'}, requestId ${terms.requestId || 'ausente'}`)
+  if (!termsOk) routeFailures++
+
+  const termsPage = await checkTermsPage(baseUrl)
+  routeChecks++
+  console.log(`${termsPage.ok ? 'PASS' : 'FAIL'} ${termsPage.message}`)
+  if (!termsPage.ok) routeFailures++
+
+  for (const [label, path, body] of [
+    ['Cadastro', '/api/signup', {}],
+    ['Login', '/api/login', { phone: '00000000000', pin: '000000' }]
+  ]) {
+    routeChecks++
+    const result = await request(baseUrl, 'POST', path, body)
+    const consentOk = result.ok && result.status === 422 && result.payload?.error?.code === 'CONSENT_REQUIRED'
+    console.log(`${consentOk ? 'PASS' : 'FAIL'} ${label} sem aceite: ${result.status || 'sem resposta'}, requestId ${result.requestId || 'ausente'}`)
+    if (!consentOk) routeFailures++
   }
 
   const unauthenticatedReport = await request(
@@ -573,6 +698,7 @@ async function main() {
     'GET',
     `/api/admin/modalities/${resourceId}/report.xlsx`
   )
+  routeChecks++
   const reportAuthOk = unauthenticatedReport.ok && [401, 403].includes(unauthenticatedReport.status)
   console.log(`${reportAuthOk ? 'PASS' : 'FAIL'} GET relatório XLSX sem sessão: ${unauthenticatedReport.status || 'sem resposta'}, requestId ${unauthenticatedReport.requestId || 'ausente'}`)
   if (!reportAuthOk) routeFailures++
@@ -583,12 +709,14 @@ async function main() {
     `/api/admin/events/${resourceId}/close`,
     {}
   )
+  routeChecks++
   const closeAuthOk = unauthenticatedClose.ok && unauthenticatedClose.status === 401 &&
     unauthenticatedClose.payload?.error?.code === 'UNAUTHENTICATED'
   console.log(`${closeAuthOk ? 'PASS' : 'FAIL'} PATCH encerramento sem sessão: ${unauthenticatedClose.status || 'sem resposta'}, requestId ${unauthenticatedClose.requestId || 'ausente'}`)
   if (!closeAuthOk) routeFailures++
 
   const unknown = await checkRoute(baseUrl, ['GET', '/api/__smoke_route_that_does_not_exist__'], true)
+  routeChecks++
   console.log(`${unknown.ok ? 'PASS' : 'FAIL'} ${unknown.message}`)
   if (!unknown.ok) routeFailures++
 
@@ -598,6 +726,7 @@ async function main() {
     false,
     true
   )
+  routeChecks++
   console.log(`${wrongMethod.ok ? 'PASS' : 'FAIL'} ${wrongMethod.message}`)
   if (!wrongMethod.ok) routeFailures++
 
@@ -628,7 +757,7 @@ async function main() {
     }
   }
 
-  console.log(`\nRotas: ${routes.length + 2 - routeFailures}/${routes.length + 2} passaram; fluxos: ${flowFailures ? 'com falha' : 'sem falha'}.`)
+  console.log(`\nRotas: ${routeChecks - routeFailures}/${routeChecks} passaram; fluxos: ${flowFailures ? 'com falha' : 'sem falha'}.`)
   if (routeFailures || flowFailures) process.exitCode = 1
 }
 
