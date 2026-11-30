@@ -1226,3 +1226,4 @@ function auditLabel(action:string) {const labels:Record<string,string>={mark_pai
 
 const isTermsPage = location.pathname.replace(/\/+$/, '') === '/termos'
 createRoot(document.getElementById('root')!).render(<React.StrictMode>{isTermsPage ? <TermsPage /> : <App />}</React.StrictMode>)
+//
