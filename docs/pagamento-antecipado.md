@@ -2,9 +2,9 @@
 
 ## Configuração
 
-1. Aplique `supabase/011_early_payment_proofs.sql` depois das migrations anteriores, depois `supabase/012_waitlist_reservations.sql` e `supabase/013_fix_payment_proof_registration_reference.sql` no projeto Supabase de desenvolvimento. Após validar, aplique as mesmas migrations em produção. A 011 cria o bucket privado e as tabelas de pagamento; a 012 ativa a prioridade da fila e a oferta/reserva transacional de vagas; a 013 corrige a referência de inscrição no envio do comprovante.
-2. No servidor, configure `SUPABASE_URL` e `SUPABASE_SECRET_KEY`. Nunca exponha a chave secret no navegador.
-3. Configure `VITE_SUPABASE_URL` e `VITE_SUPABASE_ANON_KEY` no ambiente de build do frontend. A chave anon é pública e é usada somente com as URLs de upload assinadas.
+1. Aplique `supabase/011_early_payment_proofs.sql` depois das migrations anteriores, depois `supabase/012_waitlist_reservations.sql`, `supabase/013_fix_payment_proof_registration_reference.sql` e `supabase/014_multiple_payment_proof_files.sql` no projeto Supabase de desenvolvimento. Após validar, aplique as mesmas migrations em produção. A 011 cria o bucket privado e as tabelas de pagamento; a 012 ativa a prioridade da fila e a oferta/reserva transacional de vagas; a 013 corrige a referência de inscrição no envio do comprovante; a 014 permite anexos adicionais mantendo o registro principal existente.
+2. No ambiente do servidor, configure `SUPABASE_URL`, `SUPABASE_SECRET_KEY` e `SUPABASE_ANON_KEY`. Nunca exponha a chave secret no navegador. A chave anon é pública; a API a fornece apenas na resposta autenticada que inicia um envio direto ao bucket privado.
+3. O frontend não precisa de variáveis `VITE_SUPABASE_*`: a chave anon é obtida da API durante a criação do envio, eliminando a dependência dos valores Supabase no build estático do site.
 4. Configure `CRON_SECRET` no ambiente Vercel para autenticar a tarefa diária de limpeza de comprovantes.
 5. Entre como Owner e preencha WhatsApp, chave Pix padrão, nome e cidade do recebedor nas configurações de pagamento. A chave padrão vem pré-preenchida na criação do evento e pode ser trocada por uma chave específica. Eventos pagos não podem ser publicados sem os dados válidos do recebedor e uma chave Pix.
 
@@ -17,6 +17,8 @@ Os valores iniciais são 10 minutos para concluir o envio de uma vaga reservada,
 Em eventos pagos, novas pessoas não reservam diretamente enquanto houver fila: entram no fim. Quando há vagas, o sistema oferece cada uma à primeira pessoa elegível da fila, que vê no evento a ação para aceitar e iniciar o pagamento. A reserva aceita usa o prazo configurado no evento (padrão inicial de 10 minutos); sem comprovante dentro do prazo, a reserva expira e a próxima pessoa elegível recebe a oferta. Depois do envio do comprovante, a inscrição ocupa a vaga enquanto o organizador analisa o pagamento. Para eventos gratuitos, a promoção continua automática e respeita a ordem FIFO.
 
 Reservas e entradas na fila usam o identificador da conta autenticada e são serializadas por ocorrência no banco. Repetir uma solicitação retorna a inscrição/reserva/upload existente. Organizadores podem iniciar uma reserva manualmente; passar à frente de pessoas elegíveis exige confirmação explícita e gera auditoria. Também podem cancelar uma reserva, o que libera a vaga para a fila, ou alterar a posição de alguém. Reordenar recalcula as ofertas ainda não aceitas e registra a alteração no histórico.
+
+Uma inscrição pode receber de 1 a 3 comprovantes (5 MB por arquivo, 15 MB no total), em JPG, PNG, WEBP ou PDF. O comprovante principal continua no registro `payment_proofs` existente; os anexos adicionais ficam vinculados a esse registro, compartilham seu estado de aprovação e permanecem no bucket privado. Reenvios após recusa substituem o conjunto anterior sem apagar o histórico principal.
 
 A migration 012 preserva os registros existentes. Se encontrar uma reserva ativa e uma inscrição pendente da mesma conta no mesmo evento, associa a reserva à inscrição e mantém os dois registros, registrando a reconciliação no histórico. Sobreposições de reservas com inscrições já pagas são registradas para revisão, sem cancelamento automático. Para verificar casos pendentes após a migration:
 
@@ -34,7 +36,7 @@ Arquivos aceitos: JPG, PNG, WEBP e PDF, com até 5 MB. O bucket é privado; orga
 ## Validação antes de produção
 
 - Rode `npm test` e `npm run build`.
-- Em um banco Supabase/PostgreSQL descartável com as migrations aplicadas até a 013, execute `supabase/tests/012_waitlist_reservations.sql`; o script valida prioridade, oferta individual, idempotência, expiração, retomada do próximo da fila e envio do comprovante, e termina com rollback.
+- Em um banco Supabase/PostgreSQL descartável com as migrations aplicadas até a 014, execute `supabase/tests/012_waitlist_reservations.sql`; o script valida prioridade, oferta individual, idempotência, expiração, retomada do próximo da fila e envio de comprovantes único/múltiplo, e termina com rollback.
 - No Preview, confira uma inscrição paga concluída, uma reserva expirada, um evento lotado e a lista de espera gratuita.
 - Envie um comprovante válido e tente arquivos acima do limite ou com extensão/MIME incompatível.
 - Confirme um comprovante como admin; recuse outro com motivo e confira o reenvio dentro do prazo e o bloqueio após o prazo.

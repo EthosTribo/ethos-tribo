@@ -24,6 +24,17 @@ declare
   v_same_upload_id uuid;
   v_storage_path text;
   v_proof_registration uuid;
+  v_multi_occurrence uuid;
+  v_multi_person uuid;
+  v_multi_reservation uuid;
+  v_multi_primary_upload uuid;
+  v_multi_extra_upload uuid;
+  v_multi_registration uuid;
+  v_multi_status text;
+  v_multi_duplicate boolean;
+  v_idempotent boolean;
+  v_multi_primary_path text;
+  v_multi_extra_path text;
   v_row public.registrations%rowtype;
 begin
   if not exists (
@@ -184,6 +195,13 @@ begin
   ) then
     raise exception 'The submitted proof did not complete its reservation.';
   end if;
+  if not exists (
+    select 1 from public.payment_proofs pp
+    where pp.registration_id = v_second_registration
+      and pp.file_name = 'proof.png' and pp.storage_path is not null
+  ) then
+    raise exception 'The existing single-file proof was not preserved.';
+  end if;
 
   begin
     perform public.reserve_paid_occurrence(v_occurrence_id, v_new_person);
@@ -191,6 +209,97 @@ begin
   exception when sqlstate 'P0001' then
     if sqlerrm <> 'WAITLIST_PRIORITY' then raise; end if;
   end;
+
+  insert into public.occurrences
+    (event_id, starts_at, ends_at, seats, price_cents, pix_key, location,
+     cutoff_hours, open, payment_reservation_minutes, proof_retention_days,
+     proof_resubmit_hours)
+  values
+    (v_event_id, now() + interval '3 days', now() + interval '3 days 2 hours',
+     1, 1000, 'test-key', 'Test location', 0, true, 10, 90, 72)
+  returning id into v_multi_occurrence;
+  insert into public.people (name, phone, pin_hash)
+  values ('Multiple proof test', '5511999990005', 'test-hash')
+  returning id into v_multi_person;
+
+  select reservation_id into v_multi_reservation
+  from public.reserve_paid_occurrence(v_multi_occurrence, v_multi_person);
+  v_multi_primary_path := gen_random_uuid()::text || '/' || gen_random_uuid()::text;
+  select upload_id into v_multi_primary_upload
+  from public.create_payment_upload(
+    v_multi_occurrence, v_multi_person, v_multi_primary_path, null, v_multi_reservation
+  );
+  v_multi_extra_path := gen_random_uuid()::text || '/' || gen_random_uuid()::text;
+  select upload_id into v_multi_extra_upload
+  from public.create_payment_upload(
+    v_multi_occurrence, v_multi_person, v_multi_extra_path, null, v_multi_reservation, true
+  );
+
+  begin
+    perform public.submit_payment_proofs_batch(
+      v_multi_primary_upload, v_multi_person,
+      jsonb_build_array(
+        jsonb_build_object('upload_id', v_multi_primary_upload, 'file_name', 'first.png',
+          'content_type', 'image/png', 'file_size', 5242881, 'sha256', repeat('b', 64),
+          'duplicate_hash', false),
+        jsonb_build_object('upload_id', v_multi_extra_upload, 'file_name', 'second.png',
+          'content_type', 'image/png', 'file_size', 100, 'sha256', repeat('c', 64),
+          'duplicate_hash', false)
+      ), 'Pagamentos para duas pessoas'
+    );
+    raise exception 'An oversized file was accepted in a multi-proof batch.';
+  exception when sqlstate '22023' then
+    if sqlerrm not like '%dados inválidos%' then raise; end if;
+  end;
+
+  select registration_id, status, duplicate_hash, idempotent
+  into v_multi_registration, v_multi_status, v_multi_duplicate, v_idempotent
+  from public.submit_payment_proofs_batch(
+    v_multi_primary_upload, v_multi_person,
+    jsonb_build_array(
+      jsonb_build_object('upload_id', v_multi_primary_upload, 'file_name', 'first.png',
+        'content_type', 'image/png', 'file_size', 100, 'sha256', repeat('b', 64),
+        'duplicate_hash', false),
+      jsonb_build_object('upload_id', v_multi_extra_upload, 'file_name', 'second.png',
+        'content_type', 'image/png', 'file_size', 100, 'sha256', repeat('c', 64),
+        'duplicate_hash', false)
+    ), 'Pagamentos para duas pessoas'
+  );
+  if v_multi_status <> 'pending' or v_idempotent then
+    raise exception 'The multi-proof submission did not create one pending payment.';
+  end if;
+  select idempotent into v_idempotent
+  from public.submit_payment_proofs_batch(
+    v_multi_primary_upload, v_multi_person,
+    jsonb_build_array(
+      jsonb_build_object('upload_id', v_multi_primary_upload, 'file_name', 'first.png',
+        'content_type', 'image/png', 'file_size', 100, 'sha256', repeat('b', 64),
+        'duplicate_hash', false),
+      jsonb_build_object('upload_id', v_multi_extra_upload, 'file_name', 'second.png',
+        'content_type', 'image/png', 'file_size', 100, 'sha256', repeat('c', 64),
+        'duplicate_hash', false)
+    ), 'Pagamentos para duas pessoas'
+  );
+  if not v_idempotent
+    or (select count(*) from public.payment_proof_attachments pa
+        where pa.payment_proof_id = (select pp.id from public.payment_proofs pp
+                                     where pp.registration_id = v_multi_registration)) <> 1
+    or (select count(*) from public.payment_proofs pp
+        where pp.registration_id = v_multi_registration) <> 1 then
+    raise exception 'Retrying the batch duplicated the payment or attachment.';
+  end if;
+  if not exists (
+    select 1 from storage.buckets b
+    where b.id = 'payment-proofs' and b.public = false
+  ) then
+    raise exception 'Payment proof files must remain in a private bucket.';
+  end if;
+  if not exists (
+    select 1 from pg_class c
+    where c.oid = 'public.payment_proof_attachments'::regclass and c.relrowsecurity
+  ) then
+    raise exception 'Payment proof attachment metadata must have row-level security enabled.';
+  end if;
 end;
 $$;
 

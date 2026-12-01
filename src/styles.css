@@ -296,10 +296,13 @@ input[readonly] { color: var(--tinta-2); background: #f7f6f1; }
 .proof-form { margin-top: 20px; }
 .proof-form textarea { width: 100%; padding: 12px; border: 1px solid var(--borda-input); border-radius: 12px; color: var(--tinta); font: inherit; resize: vertical; }
 .proof-form input[type="file"] { padding: 12px; border: 1px dashed var(--borda-input); border-radius: 12px; background: #fafaf8; }
+.proof-preview-list { display: grid; gap: 10px; }
 .proof-preview { display: grid; justify-items: start; gap: 9px; padding: 12px; border: 1px solid var(--borda); border-radius: 12px; }
 .proof-preview img,.proof-image { display: block; max-width: 100%; max-height: 65vh; margin: auto; object-fit: contain; }
 .proof-preview iframe,.proof-document { width: 100%; min-height: 420px; border: 1px solid var(--borda); border-radius: 10px; }
-.proof-preview > div { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.proof-preview > div { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; min-width: 0; }
+.proof-preview > div strong { overflow-wrap: anywhere; }
+.proof-pdf-label { display: grid; min-height: 72px; width: 100%; place-items: center; border-radius: 9px; color: var(--tinta-2); background: var(--fundo); font-weight: 700; }
 .payment-success { display: grid; gap: 12px; margin-top: 18px; padding: 16px; border-radius: 14px; background: var(--destaque-suave); }
 .payment-success p { margin: 0; font-size: 13px; }
 .proof-status { display: grid; gap: 6px; margin: 12px 0; padding: 14px; border: 1px solid var(--borda); border-radius: 13px; background: #fff; font-size: 13px; }
@@ -311,6 +314,9 @@ input[readonly] { color: var(--tinta-2); background: #f7f6f1; }
 .proof-actions { flex-wrap: wrap; }
 .proof-document { min-height: min(70vh,700px); }
 .proof-viewer-actions { display: flex; flex-wrap: wrap; gap: 9px; margin-bottom: 12px; }
+.proof-file-list { display: grid; gap: 6px; margin-bottom: 12px; }
+.proof-file-list .text-button { overflow-wrap: anywhere; text-align: left; }
+.proof-file-list .text-button.active { color: var(--verde); font-weight: 700; }
 .proof-unsupported { padding: 18px; border: 1px solid var(--borda); border-radius: 12px; background: var(--fundo); }
 @media (max-width: 520px) {
   .roster li.registration-row { display: grid; grid-template-columns: 24px minmax(0,1fr) auto; align-items: start; gap: 8px; }

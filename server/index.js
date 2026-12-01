@@ -8,7 +8,8 @@ import { isValidModalityName, modalityDistance, normalizeModality, withCounts } 
 import { normalizeLocation } from './location-utils.js'
 import { isValidPersonPassword } from '../shared/person-password-utils.js'
 import { hasRequiredTermsConsent } from './terms-utils.js'
-import { inspectPaymentProof, safePaymentFileName } from './payment-file-utils.js'
+import { inspectPaymentProof, safePaymentFileName, validatePaymentProofBatch } from './payment-file-utils.js'
+import { MAX_PAYMENT_PROOF_FILES } from '../shared/payment-proof-limits.js'
 import { errorDetails, log } from './logger.js'
 
 const app = express()
@@ -553,9 +554,24 @@ async function reservationsByOccurrence(occurrenceIds) {
 
 async function proofsByRegistration(registrationIds) {
   if (!registrationIds.length) return []
-  return result(supabase.from('payment_proofs')
+  const proofs = await result(supabase.from('payment_proofs')
     .select('id,registration_id,storage_path,file_name,content_type,file_size,sha256,comment,status,refusal_reason,resubmit_until,duplicate_hash,submitted_at')
     .in('registration_id', registrationIds))
+  if (!proofs.length) return []
+  const attachments = await result(supabase.from('payment_proof_attachments')
+    .select('payment_proof_id,id,file_name,content_type,file_size,sha256,duplicate_hash,storage_path')
+    .in('payment_proof_id', proofs.map(proof => proof.id)))
+  const attachmentsByProof = new Map()
+  for (const attachment of attachments) {
+    const list = attachmentsByProof.get(attachment.payment_proof_id) || []
+    list.push(attachment)
+    attachmentsByProof.set(attachment.payment_proof_id, list)
+  }
+  return proofs.map(proof => ({
+    ...proof,
+    attachments: attachmentsByProof.get(proof.id) || [],
+    file_count: 1 + (attachmentsByProof.get(proof.id) || []).length
+  }))
 }
 
 async function proofStatusesByRegistration(registrationIds) {
@@ -960,7 +976,8 @@ app.get('/api/occurrences/:id', auth, wrap(async (req, res) => {
         payment_proof_comment: proof?.comment,
         payment_proof_duplicate_hash: proof?.duplicate_hash,
         payment_proof_file_name: proof?.file_name,
-        payment_proof_content_type: proof?.content_type
+        payment_proof_content_type: proof?.content_type,
+        payment_proof_file_count: proof?.file_count
       } : registration.person_id === req.user.id ? {
         payment_proof_status: proof?.status,
         payment_proof_comment: proof?.comment,
@@ -1001,8 +1018,13 @@ app.get('/api/occurrences/:id', auth, wrap(async (req, res) => {
 }))
 
 async function createPaymentUpload(req, res, {
-  occurrenceId, reservationId = null, registrationId = null
+  occurrenceId, reservationId = null, registrationId = null, forceNew = false
 }) {
+  const storageApiKey = process.env.SUPABASE_ANON_KEY?.trim()
+  if (!storageApiKey) {
+    fail(res, 503, 'O envio de comprovantes está indisponível. Peça ao organizador para configurar o Supabase no servidor.')
+    return null
+  }
   const storagePath = `${randomUUID()}/${randomUUID()}`
   let upload
   try {
@@ -1011,7 +1033,8 @@ async function createPaymentUpload(req, res, {
       p_person_id: req.user.id,
       p_storage_path: storagePath,
       p_reservation_id: reservationId,
-      p_registration_id: registrationId
+      p_registration_id: registrationId,
+      p_force_new: forceNew
     })
   } catch (error) {
     if (error?.message?.startsWith('Limite de envio atingido.')) {
@@ -1020,17 +1043,22 @@ async function createPaymentUpload(req, res, {
     }
     throw error
   }
+  return signedPaymentUpload(upload, storageApiKey)
+}
+
+async function signedPaymentUpload(upload, storageApiKey) {
   const signed = await supabase.storage.from(PAYMENT_PROOF_BUCKET)
-    .createSignedUploadUrl(upload.storage_path, { upsert: false })
+    .createSignedUploadUrl(upload.storage_path, { upsert: true })
   if (signed.error) throw new Error(signed.error.message)
   const uploadUrl = new URL(
     signed.data.signedUrl.replace(/^\//, ''),
     `${process.env.SUPABASE_URL.replace(/\/+$/, '')}/storage/v1/`
   ).toString()
   return {
-    uploadId: upload.upload_id,
+    uploadId: upload.upload_id || upload.id,
     uploadUrl,
     token: signed.data.token,
+    storageApiKey,
     expiresAt: upload.expires_at
   }
 }
@@ -1105,53 +1133,156 @@ app.post('/api/registrations/:id/proof-upload', auth, requirePerson, wrap(async 
   res.status(201).json({ ...upload, pixKey })
 }))
 
-app.post('/api/payment-uploads/:id/complete', auth, requirePerson, wrap(async (req, res) => {
-  const upload = await uploadRecord(req.params.id, req.user.id)
-  if (!upload || upload.status !== 'created' || new Date(upload.expires_at).getTime() <= Date.now()) {
+app.post('/api/payment-uploads/:id/additional', auth, requirePerson, wrap(async (req, res) => {
+  const count = req.body.count
+  if (!Number.isInteger(count) || count < 1 || count > MAX_PAYMENT_PROOF_FILES - 1) {
+    return fail(res, 422, 'É possível adicionar de 1 a 2 comprovantes.')
+  }
+  const baseUpload = await uploadRecord(req.params.id, req.user.id)
+  if (!baseUpload || baseUpload.status !== 'created' || new Date(baseUpload.expires_at).getTime() <= Date.now()) {
     return fail(res, 409, 'O envio expirou. Inicie novamente.')
   }
-  const { data: file, error: downloadError } = await supabase.storage
-    .from(PAYMENT_PROOF_BUCKET).download(upload.storage_path)
-  if (downloadError) throw new Error(downloadError.message)
-  const fileBuffer = Buffer.from(await file.arrayBuffer())
-  const declaredMime = String(req.body.contentType || file.type || '')
-  let inspected
+  const storageApiKey = process.env.SUPABASE_ANON_KEY?.trim()
+  if (!storageApiKey) {
+    return fail(res, 503, 'O envio de comprovantes está indisponível. Peça ao organizador para configurar o Supabase no servidor.')
+  }
+  let existingQuery = supabase.from('payment_uploads').select('*')
+    .eq('person_id', req.user.id).eq('occurrence_id', baseUpload.occurrence_id)
+    .eq('status', 'created').gt('expires_at', now()).order('created_at')
+  existingQuery = baseUpload.reservation_id
+    ? existingQuery.eq('reservation_id', baseUpload.reservation_id)
+    : existingQuery.eq('registration_id', baseUpload.registration_id)
+  const existing = (await result(existingQuery)).filter(upload => upload.id !== baseUpload.id).slice(0, count)
+  const uploads = await Promise.all(existing.map(upload => signedPaymentUpload(upload, storageApiKey)))
   try {
-    inspected = inspectPaymentProof(fileBuffer, declaredMime)
-  } catch (error) {
-    const cleanup = await supabase.storage.from(PAYMENT_PROOF_BUCKET).remove([upload.storage_path])
-    if (cleanup.error) {
-      await enqueuePaymentStorageCleanup(upload.storage_path)
-      logRequest(req, 'payment_proof.invalid_upload_cleanup_failed', { code: cleanup.error.name }, 'error')
+    for (let index = existing.length; index < count; index++) {
+      const upload = await createPaymentUpload(req, res, {
+        occurrenceId: baseUpload.occurrence_id,
+        reservationId: baseUpload.reservation_id,
+        registrationId: baseUpload.registration_id,
+        forceNew: true
+      })
+      if (!upload) {
+        if (uploads.length) {
+          await result(supabase.from('payment_uploads').update({ status: 'expired' })
+            .in('id', uploads.map(created => created.uploadId)))
+        }
+        return
+      }
+      uploads.push(upload)
     }
-    await result(supabase.from('payment_uploads').update({ status: 'expired' }).eq('id', upload.id))
+  } catch (error) {
+    if (uploads.length) {
+      await result(supabase.from('payment_uploads').update({ status: 'expired' })
+        .in('id', uploads.map(created => created.uploadId)))
+    }
+    throw error
+  }
+  res.status(201).json({ uploads })
+}))
+
+app.post('/api/payment-uploads/:id/complete', auth, requirePerson, wrap(async (req, res) => {
+  const anchor = await uploadRecord(req.params.id, req.user.id)
+  if (!anchor) {
+    return fail(res, 409, 'O envio expirou. Inicie novamente.')
+  }
+  const requestedFiles = Array.isArray(req.body.files) ? req.body.files : [{
+    uploadId: req.params.id, fileName: req.body.fileName, contentType: req.body.contentType
+  }]
+  if (!requestedFiles.length || requestedFiles.length > MAX_PAYMENT_PROOF_FILES
+    || requestedFiles.some(file => !file || typeof file.uploadId !== 'string'
+      || typeof file.fileName !== 'string' || typeof file.contentType !== 'string')
+    || new Set(requestedFiles.map(file => file.uploadId)).size !== requestedFiles.length) {
+    return fail(res, 422, 'Envie de 1 a 3 comprovantes diferentes.')
+  }
+  const comment = String(req.body.comment || '')
+  if (comment.length > 500) return fail(res, 422, 'O comentário deve ter até 500 caracteres.')
+  const uploadIds = requestedFiles.map(file => file.uploadId)
+  const uploads = await result(supabase.from('payment_uploads').select('*')
+    .eq('person_id', req.user.id).in('id', uploadIds))
+  if (uploads.length !== requestedFiles.length) return fail(res, 403, 'Um ou mais envios não pertencem à sua conta.')
+  const uploadsById = new Map(uploads.map(upload => [upload.id, upload]))
+  if (uploads.some(item => item.occurrence_id !== anchor.occurrence_id
+      || item.registration_id !== anchor.registration_id || item.reservation_id !== anchor.reservation_id)) {
+    return fail(res, 422, 'Os comprovantes devem pertencer ao mesmo pagamento.')
+  }
+  if (uploads.some(item => !['created', 'submitted'].includes(item.status)
+    || (item.status === 'created' && new Date(item.expires_at).getTime() <= Date.now()))) {
+    return fail(res, 409, 'Um envio expirou. Reabra o pagamento para tentar novamente.')
+  }
+  const fileEntries = []
+  for (const requested of requestedFiles) {
+    const currentUpload = uploadsById.get(requested.uploadId)
+    const fileName = safePaymentFileName(requested.fileName)
+    const { data: storedFile, error: downloadError } = await supabase.storage
+      .from(PAYMENT_PROOF_BUCKET).download(currentUpload.storage_path)
+    if (downloadError) throw new Error(downloadError.message)
+    const fileBuffer = Buffer.from(await storedFile.arrayBuffer())
+    let inspected
+    try {
+      inspected = inspectPaymentProof(fileBuffer, requested.contentType)
+    } catch (error) {
+      const cleanup = await supabase.storage.from(PAYMENT_PROOF_BUCKET).remove([currentUpload.storage_path])
+      if (cleanup.error) {
+        await enqueuePaymentStorageCleanup(currentUpload.storage_path)
+        logRequest(req, 'payment_proof.invalid_upload_cleanup_failed', { code: cleanup.error.name }, 'error')
+      }
+      await result(supabase.from('payment_uploads').update({ status: 'expired' }).eq('id', currentUpload.id))
+      return fail(res, 422, `${fileName}: ${error.message}`)
+    }
+    fileEntries.push({
+      uploadId: currentUpload.id,
+      fileName,
+      contentType: inspected.contentType,
+      fileSize: inspected.size,
+      sha256: hash(fileBuffer)
+    })
+  }
+  try {
+    validatePaymentProofBatch(fileEntries)
+  } catch (error) {
     return fail(res, 422, error.message)
   }
 
-  const comment = String(req.body.comment || '')
-  if (comment.length > 500) return fail(res, 422, 'O comentário deve ter até 500 caracteres.')
-  const fileName = safePaymentFileName(req.body.fileName)
-  const digest = hash(fileBuffer)
-  let duplicateQuery = supabase.from('payment_proofs').select('id').eq('sha256', digest)
-  if (upload.registration_id) duplicateQuery = duplicateQuery.neq('registration_id', upload.registration_id)
-  duplicateQuery = duplicateQuery.limit(1)
-  const duplicate = await result(duplicateQuery)
-  const previous = upload.registration_id
+  const hashes = [...new Set(fileEntries.map(file => file.sha256))]
+  const [existingProofs, existingAttachments] = await Promise.all([
+    result(supabase.from('payment_proofs').select('registration_id,sha256').in('sha256', hashes)),
+    result(supabase.from('payment_proof_attachments').select('payment_proof_id,sha256').in('sha256', hashes))
+  ])
+  const attachmentProofIds = [...new Set(existingAttachments.map(file => file.payment_proof_id))]
+  const attachmentProofs = attachmentProofIds.length
+    ? await result(supabase.from('payment_proofs').select('id,registration_id').in('id', attachmentProofIds))
+    : []
+  const attachmentRegistrationByProof = new Map(attachmentProofs.map(proof => [proof.id, proof.registration_id]))
+  const previous = anchor.registration_id
     ? await result(supabase.from('payment_proofs').select('storage_path')
-      .eq('registration_id', upload.registration_id).maybeSingle())
+      .eq('registration_id', anchor.registration_id).maybeSingle())
     : null
-  const [submission] = await rpc('submit_payment_proof', {
-    p_upload_id: upload.id,
+  const seenHashes = new Set()
+  const submissionFiles = fileEntries.map(file => {
+    const duplicateHash = seenHashes.has(file.sha256)
+      || existingProofs.some(proof => proof.sha256 === file.sha256 && proof.registration_id !== anchor.registration_id)
+      || existingAttachments.some(attachment => attachment.sha256 === file.sha256
+        && attachmentRegistrationByProof.get(attachment.payment_proof_id) !== anchor.registration_id)
+    seenHashes.add(file.sha256)
+    return {
+      upload_id: file.uploadId,
+      file_name: file.fileName,
+      content_type: file.contentType,
+      file_size: file.fileSize,
+      sha256: file.sha256,
+      duplicate_hash: duplicateHash
+    }
+  })
+  const [submission] = await rpc('submit_payment_proofs_batch', {
+    p_primary_upload_id: fileEntries[0].uploadId,
     p_person_id: req.user.id,
-    p_file_name: fileName,
-    p_content_type: inspected.contentType,
-    p_file_size: inspected.size,
-    p_sha256: digest,
-    p_comment: comment,
-    p_duplicate_hash: duplicate.length > 0
+    p_files: submissionFiles,
+    p_comment: comment
   })
   let cleanupWarning = false
-  if (previous?.storage_path && previous.storage_path !== upload.storage_path) {
+  const primaryUpload = uploadsById.get(fileEntries[0].uploadId)
+  if (previous?.storage_path && previous.storage_path !== primaryUpload.storage_path) {
     const cleanup = await supabase.storage.from(PAYMENT_PROOF_BUCKET).remove([previous.storage_path])
     if (cleanup.error) {
       await enqueuePaymentStorageCleanup(previous.storage_path)
@@ -1431,21 +1562,36 @@ app.patch('/api/admin/registrations/:id/payment', auth, requireOrganizer, wrap(a
 
 app.get('/api/admin/registrations/:id/proof-url', auth, requireOrganizer, wrap(async (req, res) => {
   const proof = await result(supabase.from('payment_proofs')
-    .select('storage_path,status,file_name,content_type').eq('registration_id', req.params.id).maybeSingle())
-  if (!proof || !proof.storage_path || proof.status === 'removed' || proof.status === 'expired') {
+    .select('id,storage_path,status,file_name,content_type,duplicate_hash')
+    .eq('registration_id', req.params.id).maybeSingle())
+  if (!proof || proof.status === 'removed' || proof.status === 'expired') {
     return fail(res, 404, 'Comprovante não encontrado.')
   }
-  const signed = await supabase.storage.from(PAYMENT_PROOF_BUCKET)
-    .createSignedUrl(proof.storage_path, PAYMENT_PROOF_URL_TTL_SECONDS)
-  if (signed.error) throw new Error(signed.error.message)
-  const downloadable = await supabase.storage.from(PAYMENT_PROOF_BUCKET)
-    .createSignedUrl(proof.storage_path, PAYMENT_PROOF_URL_TTL_SECONDS, { download: proof.file_name })
-  if (downloadable.error) throw new Error(downloadable.error.message)
-  res.json({
-    url: signed.data.signedUrl, expiresIn: PAYMENT_PROOF_URL_TTL_SECONDS,
-    downloadUrl: downloadable.data.signedUrl,
-    fileName: proof.file_name, contentType: proof.content_type
-  })
+  const attachments = await result(supabase.from('payment_proof_attachments')
+    .select('storage_path,file_name,content_type,duplicate_hash')
+    .eq('payment_proof_id', proof.id).order('created_at'))
+  const storedFiles = [
+    { storage_path: proof.storage_path, file_name: proof.file_name,
+      content_type: proof.content_type, duplicate_hash: proof.duplicate_hash },
+    ...attachments
+  ].filter(file => file.storage_path)
+  if (!storedFiles.length) return fail(res, 404, 'Os arquivos deste comprovante não estão mais disponíveis.')
+  const files = await Promise.all(storedFiles.map(async file => {
+    const [signed, downloadable] = await Promise.all([
+      supabase.storage.from(PAYMENT_PROOF_BUCKET)
+        .createSignedUrl(file.storage_path, PAYMENT_PROOF_URL_TTL_SECONDS),
+      supabase.storage.from(PAYMENT_PROOF_BUCKET)
+        .createSignedUrl(file.storage_path, PAYMENT_PROOF_URL_TTL_SECONDS, { download: file.file_name })
+    ])
+    if (signed.error) throw new Error(signed.error.message)
+    if (downloadable.error) throw new Error(downloadable.error.message)
+    return {
+      url: signed.data.signedUrl, downloadUrl: downloadable.data.signedUrl,
+      fileName: file.file_name, contentType: file.content_type,
+      duplicateHash: file.duplicate_hash
+    }
+  }))
+  res.json({ ...files[0], files, expiresIn: PAYMENT_PROOF_URL_TTL_SECONDS })
 }))
 
 app.patch('/api/admin/registrations/:id/proof', auth, requireOrganizer, wrap(async (req, res) => {
@@ -1577,6 +1723,10 @@ app.get('/api/internal/payment-proof-cleanup', wrap(async (req, res) => {
     if (!occurrence) return false
     return new Date(occurrence.ends_at).getTime() + occurrence.proof_retention_days * 86400000 <= Date.now()
   })
+  const expiredAttachments = expiredProofs.length
+    ? await result(supabase.from('payment_proof_attachments').select('id,storage_path')
+      .in('payment_proof_id', expiredProofs.map(proof => proof.id)).not('storage_path', 'is', null))
+    : []
 
   const expiredUploads = await result(supabase.from('payment_uploads')
     .select('id,storage_path').eq('status', 'created').lte('expires_at', now()).limit(500))
@@ -1584,6 +1734,7 @@ app.get('/api/internal/payment-proof-cleanup', wrap(async (req, res) => {
     .select('storage_path').order('created_at').limit(500))
   const storagePaths = [...new Set([
     ...expiredProofs.map(proof => proof.storage_path),
+    ...expiredAttachments.map(attachment => attachment.storage_path),
     ...expiredUploads.map(upload => upload.storage_path),
     ...queued.map(row => row.storage_path)
   ].filter(Boolean))]
@@ -1593,6 +1744,10 @@ app.get('/api/internal/payment-proof-cleanup', wrap(async (req, res) => {
   }
 
   const cleanedAt = now()
+  if (expiredAttachments.length) {
+    await result(supabase.from('payment_proof_attachments').update({ storage_path: null })
+      .in('id', expiredAttachments.map(attachment => attachment.id)))
+  }
   if (expiredProofs.length) {
     await result(supabase.from('payment_proofs').update({
       storage_path: null, status: 'expired', storage_deleted_at: cleanedAt, updated_at: cleanedAt
@@ -1607,9 +1762,9 @@ app.get('/api/internal/payment-proof-cleanup', wrap(async (req, res) => {
     await result(supabase.from('payment_uploads').update({ status: 'expired' })
       .in('id', expiredUploads.map(upload => upload.id)))
   }
-  if (queued.length) {
+  if (storagePaths.length) {
     await result(supabase.from('payment_storage_cleanup_queue').delete()
-      .in('storage_path', queued.map(row => row.storage_path)))
+      .in('storage_path', storagePaths))
   }
   await result(supabase.from('payment_reservations').update({ status: 'expired' })
     .eq('status', 'active').lte('expires_at', cleanedAt))

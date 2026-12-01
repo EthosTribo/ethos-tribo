@@ -2,6 +2,7 @@ import React, { FormEvent, useCallback, useEffect, useMemo, useRef, useState } f
 import { createRoot } from 'react-dom/client'
 import { isValidPersonPassword } from '../shared/person-password-utils.js'
 import { LOCATION_REFERENCE_GUIDANCE } from '../shared/location-copy.js'
+import { MAX_PAYMENT_PROOF_BYTES, MAX_PAYMENT_PROOF_FILES, MAX_PAYMENT_PROOF_TOTAL_BYTES, paymentProofMime } from '../shared/payment-proof-limits.js'
 import './styles.css'
 
 type User = { id: string; name: string; phone?: string; email?: string; role?: 'owner' | 'admin'; kind: 'person' | 'organizer'; pinResetRequired?: boolean }
@@ -38,10 +39,12 @@ type Registration = {
   payment_proof_status?: string; payment_proof_comment?: string
   payment_proof_refusal_reason?: string; payment_proof_resubmit_until?: string
   payment_proof_duplicate_hash?: boolean; payment_proof_file_name?: string; payment_proof_content_type?: string
+  payment_proof_file_count?: number
 }
 type PaymentReservationRow = {id:string;person_id:string;name:string;expires_at:string;registration_id?:string}
 type OccurrenceDetail = { occurrence: EventItem; registrations: Registration[]; reservations:PaymentReservationRow[]; my_reservation?:{id:string;expires_at:string;registration_id?:string}|null; closedForJoin: boolean; ownerName: string; ownerWhatsapp: string }
-type PaymentUpload = { uploadId: string; uploadUrl: string; token: string; expiresAt: string }
+type PaymentUpload = { uploadId: string; uploadUrl: string; token: string; storageApiKey: string; expiresAt: string }
+type ProofFileView = {url:string;downloadUrl:string;fileName:string;contentType:string;duplicateHash?:boolean}
 type PaymentSession = {
   occurrenceId: string; registrationId?: string; reservationId?: string; expiresAt: string
   pixKey: string; upload: PaymentUpload; resubmission: boolean; existingRegistration: boolean
@@ -252,7 +255,7 @@ function App() {
   const [paymentEvent, setPaymentEvent] = useState<EventItem | null>(null)
   const [paymentSession, setPaymentSession] = useState<PaymentSession | null>(null)
   const [paymentReturnScreen, setPaymentReturnScreen] = useState('detail')
-  const [proofPreview, setProofPreview] = useState<{url:string;downloadUrl:string;fileName:string;contentType:string}|null>(null)
+  const [proofPreview, setProofPreview] = useState<{files:ProofFileView[];activeIndex:number}|null>(null)
   const [inviteLink, setInviteLink] = useState('')
   const [modal, setModal] = useState('')
   const [selectedId, setSelectedId] = useState('')
@@ -413,9 +416,9 @@ function App() {
       setError(failure instanceof Error ? failure.message : 'Não foi possível iniciar o pagamento.')
     }
   }
-  async function submitPaymentProof(uploadId:string, fileName:string, contentType:string, comment:string) {
+  async function submitPaymentProof(uploadId:string, files:{uploadId:string;fileName:string;contentType:string}[], comment:string) {
     const completed = await api<{cleanupWarning:boolean}>(`/payment-uploads/${encodeURIComponent(uploadId)}/complete`, {
-      method:'POST', body:{fileName,contentType,comment}
+      method:'POST', body:{files,comment}
     })
     await refresh()
     return completed
@@ -445,10 +448,10 @@ function App() {
   }
   async function previewPaymentProof(registration:Registration) {
     try {
-      const proof = await api<{url:string;downloadUrl:string;fileName:string;contentType:string}>(
+      const proof = await api<{files:ProofFileView[]}>(
         `/admin/registrations/${encodeURIComponent(registration.id)}/proof-url`
       )
-      setProofPreview(proof)
+      setProofPreview({files:proof.files,activeIndex:0})
     } catch (failure) {
       setError(failure instanceof Error?failure.message:'Não foi possível abrir o comprovante.')
     }
@@ -731,16 +734,19 @@ function App() {
       'Você entrou na lista de espera.'
     ).then(done=>{if(done)setModal('')})}>Entrar na lista de espera</button></div>
     </Modal>}
-    {proofPreview&&<Modal title={`Comprovante · ${proofPreview.fileName}`} onClose={()=>setProofPreview(null)}>
+    {proofPreview&&proofPreview.files[proofPreview.activeIndex]&&<Modal title={`Comprovantes · ${proofPreview.files.length} arquivo${proofPreview.files.length===1?'':'s'}`} onClose={()=>setProofPreview(null)}>
+    <div className="proof-file-list">{proofPreview.files.map((file,index)=><button key={`${file.fileName}-${index}`} className={`text-button ${proofPreview.activeIndex===index?'active':''}`} onClick={()=>setProofPreview(current=>current?{...current,activeIndex:index}:current)}>{index+1}. {file.fileName}{file.duplicateHash?' · possível duplicado':''}</button>)}</div>
+    {(()=>{const file=proofPreview.files[proofPreview.activeIndex];return <>
     <div className="proof-viewer-actions">
-      <a className="button secondary small" href={proofPreview.url} target="_blank" rel="noopener noreferrer">Abrir em nova aba</a>
-      <a className="button primary small" href={proofPreview.downloadUrl}>Baixar</a>
+      <a className="button secondary small" href={file.url} target="_blank" rel="noopener noreferrer">Abrir em nova aba</a>
+      <a className="button primary small" href={file.downloadUrl}>Baixar</a>
     </div>
-    {proofPreview.contentType==='application/pdf'
-      ?<iframe className="proof-document" title={`Comprovante PDF: ${proofPreview.fileName}`} src={proofPreview.url}/>
-      :proofPreview.contentType.startsWith('image/')
-        ?<img className="proof-image" src={proofPreview.url} alt={`Comprovante: ${proofPreview.fileName}`}/>
+    {file.contentType==='application/pdf'
+      ?<iframe className="proof-document" title={`Comprovante PDF: ${file.fileName}`} src={file.url}/>
+      :file.contentType.startsWith('image/')
+        ?<img className="proof-image" src={file.url} alt={`Comprovante: ${file.fileName}`}/>
         :<p className="proof-unsupported">A pré-visualização deste formato não está disponível. Use “Abrir em nova aba” ou “Baixar”.</p>}
+    </>})()}
     </Modal>}
   </div>
 }
@@ -902,32 +908,51 @@ function Badge({ type, children }: {type:'paid'|'pending'|'wait';children:React.
 }
 function EmptyState({ title, text, action }: { title:string;text:string;action?:React.ReactNode }) { return <div className="empty-state"><div className="empty-icon"><Icon name="empty" /></div><h2>{title}</h2><p>{text}</p>{action}</div> }
 
+function proofFileKey(file:File) { return `${file.name}\u0000${file.size}\u0000${file.lastModified}` }
+
 function PaymentFlow({event,session,userName,ownerWhatsapp,onSubmit,onClose,onMine}:{
   event:EventItem;session:PaymentSession;userName:string;ownerWhatsapp:string
-  onSubmit:(uploadId:string,fileName:string,contentType:string,comment:string)=>Promise<{cleanupWarning:boolean}>
+  onSubmit:(uploadId:string,files:{uploadId:string;fileName:string;contentType:string}[],comment:string)=>Promise<{cleanupWarning:boolean}>
   onClose:()=>void;onMine:()=>void
 }) {
-  const [file,setFile]=useState<File|null>(null)
+  const [files,setFiles]=useState<File[]>([])
+  const [extraUploads,setExtraUploads]=useState<PaymentUpload[]>([])
+  const [fileUploads,setFileUploads]=useState<Record<string,PaymentUpload>>({})
+  const [uploadedKeys,setUploadedKeys]=useState<string[]>([])
   const [comment,setComment]=useState('')
   const [paymentDone,setPaymentDone]=useState(false)
   const [paymentCleanupWarning,setPaymentCleanupWarning]=useState(false)
   const [sending,setSending]=useState(false)
+  const [uploadProgress,setUploadProgress]=useState('')
   const [error,setError]=useState('')
   const [remaining,setRemaining]=useState(Math.max(0,Math.ceil((new Date(session.expiresAt).getTime()-Date.now())/1000)))
   const fileInputRef=useRef<HTMLInputElement>(null)
-  const previewUrl=useMemo(()=>file?URL.createObjectURL(file):'', [file])
+  const previews=useMemo(()=>files.map(file=>({file,url:URL.createObjectURL(file)})),[files])
   useEffect(()=>{
-    if(!previewUrl)return
-    return ()=>URL.revokeObjectURL(previewUrl)
-  },[previewUrl])
+    return ()=>previews.forEach(preview=>URL.revokeObjectURL(preview.url))
+  },[previews])
   useEffect(()=>{
     const timer=window.setInterval(()=>setRemaining(Math.max(0,Math.ceil((new Date(session.expiresAt).getTime()-Date.now())/1000))),1000)
     return ()=>window.clearInterval(timer)
   },[session.expiresAt])
-  const mimeForFile=(selected:File)=>{
-    if(['image/jpeg','image/png','image/webp','application/pdf'].includes(selected.type))return selected.type
-    const extension=selected.name.toLowerCase().split('.').pop()
-    return extension==='jpg'||extension==='jpeg'?'image/jpeg':extension==='png'?'image/png':extension==='webp'?'image/webp':extension==='pdf'?'application/pdf':''
+  function addFiles(selected:FileList|null) {
+    if(!selected)return
+    const next=[...files]
+    let message=''
+    for(const candidate of Array.from(selected)){
+      if(!paymentProofMime(candidate)){message=`${candidate.name}: escolha um arquivo JPG, PNG, WEBP ou PDF.`;continue}
+      if(candidate.size<1||candidate.size>MAX_PAYMENT_PROOF_BYTES){message=`${candidate.name}: cada comprovante deve ter até 5 MB.`;continue}
+      if(next.some(existing=>existing.name===candidate.name&&existing.size===candidate.size&&existing.lastModified===candidate.lastModified))continue
+      if(next.length>=MAX_PAYMENT_PROOF_FILES){message='Você pode anexar até 3 comprovantes por envio.';continue}
+      next.push(candidate)
+    }
+    if(next.reduce((total,file)=>total+file.size,0)>MAX_PAYMENT_PROOF_TOTAL_BYTES){
+      message='O tamanho total dos comprovantes não pode ultrapassar 15 MB.'
+    }else{
+      setFiles(next)
+    }
+    setError(message)
+    if(fileInputRef.current)fileInputRef.current.value=''
   }
   const copy=async(value:string,label:string)=>{
     try {await navigator.clipboard.writeText(value);setError('');window.alert(`${label} copiado.`)}
@@ -935,34 +960,75 @@ function PaymentFlow({event,session,userName,ownerWhatsapp,onSubmit,onClose,onMi
   }
   async function submit(e:FormEvent<HTMLFormElement>){
     e.preventDefault();setError('')
-    if(!file){setError('Anexe o comprovante antes de continuar.');return}
-    const contentType=mimeForFile(file)
-    if(!contentType){setError('Escolha um arquivo JPG, PNG, WEBP ou PDF.');return}
-    if(file.size<1||file.size>5*1024*1024){setError('O comprovante deve ter até 5 MB.');return}
+    if(!files.length){setError('Anexe pelo menos um comprovante antes de continuar.');return}
+    const fileMetadata=files.map(file=>({file,contentType:paymentProofMime(file)}))
+    if(fileMetadata.some(entry=>!entry.contentType)){setError('Escolha arquivos JPG, PNG, WEBP ou PDF.');return}
+    if(fileMetadata.some(entry=>entry.file.size<1||entry.file.size>MAX_PAYMENT_PROOF_BYTES)){setError('Cada comprovante deve ter até 5 MB.');return}
+    if(files.length>MAX_PAYMENT_PROOF_FILES){setError('Você pode anexar até 3 comprovantes por envio.');return}
     if(remaining<=0){setError(session.existingRegistration?'O prazo do link de envio expirou. Reabra o envio para tentar novamente.':'A reserva expirou. Volte ao evento para tentar novamente.');return}
-    const supabaseUrl=import.meta.env.VITE_SUPABASE_URL?.trim()
-    const anonKey=import.meta.env.VITE_SUPABASE_ANON_KEY?.trim()
-    if(!supabaseUrl||!anonKey){setError('O envio de comprovantes não está configurado neste ambiente.');return}
     setSending(true)
     try {
-      const response=await fetch(session.upload.uploadUrl,{
-        method:'PUT',
-        credentials:'omit',
-        headers:{
-          apikey:anonKey,
-          Authorization:`Bearer ${anonKey}`,
-          'Content-Type':contentType,
-          'x-upsert':'false'
-        },
-        body:file
-      })
-      if(!response.ok)throw new Error(`O armazenamento recusou o arquivo (HTTP ${response.status}).`)
-      const submitted=await onSubmit(session.upload.uploadId,file.name,contentType,comment)
+      setUploadProgress('Preparando os comprovantes…')
+      const selectedKeys=fileMetadata.map(({file})=>proofFileKey(file))
+      const assignments={...fileUploads}
+      const alreadyUploaded=new Set(uploadedKeys)
+      const available=[session.upload,...extraUploads]
+      const reserved=new Set(Object.entries(assignments)
+        .filter(([key])=>selectedKeys.includes(key)||alreadyUploaded.has(key))
+        .map(([,upload])=>upload.uploadId))
+      let free=available.filter(upload=>!reserved.has(upload.uploadId))
+      let missing=selectedKeys.filter(key=>!assignments[key]).length
+      if(missing>free.length){
+        const createCount=missing-free.length
+        if(available.length+createCount>MAX_PAYMENT_PROOF_FILES){
+          throw new Error('Para alterar os arquivos após uma falha, volte ao evento e reabra o envio.')
+        }
+        const additional=await api<{uploads:PaymentUpload[]}>(`/payment-uploads/${encodeURIComponent(session.upload.uploadId)}/additional`,{
+          method:'POST',body:{count:createCount}
+        })
+        setExtraUploads(current=>[...current,...additional.uploads])
+        available.push(...additional.uploads)
+        free=available.filter(upload=>!reserved.has(upload.uploadId))
+      }
+      for(const key of selectedKeys){
+        if(!assignments[key]){
+          const next=free.shift()
+          if(!next)throw new Error('Não foi possível preparar o envio. Reabra o pagamento e tente novamente.')
+          assignments[key]=next
+        }
+      }
+      setFileUploads(assignments)
+      const submittedFiles:{uploadId:string;fileName:string;contentType:string}[]=[]
+      for(let index=0;index<fileMetadata.length;index++){
+        const {file,contentType}=fileMetadata[index]
+        const fileKey=selectedKeys[index]
+        setUploadProgress(`Enviando comprovante ${index+1} de ${fileMetadata.length}…`)
+        const upload=assignments[fileKey]
+        if(!alreadyUploaded.has(fileKey)){
+          const response=await fetch(upload.uploadUrl,{
+            method:'PUT',
+            credentials:'omit',
+            headers:{
+              apikey:upload.storageApiKey,
+              Authorization:`Bearer ${upload.storageApiKey}`,
+              'Content-Type':contentType,
+              'x-upsert':'true'
+            },
+            body:file
+          })
+          if(!response.ok)throw new Error(`${file.name}: o armazenamento recusou o arquivo (HTTP ${response.status}).`)
+          alreadyUploaded.add(fileKey)
+          setUploadedKeys([...alreadyUploaded])
+        }
+        submittedFiles.push({uploadId:upload.uploadId,fileName:file.name,contentType})
+      }
+      setUploadProgress('Salvando comprovantes…')
+      const submitted=await onSubmit(session.upload.uploadId,submittedFiles,comment)
       setPaymentDone(true)
       setPaymentCleanupWarning(submitted.cleanupWarning)
     } catch(failure) {
       setError(failure instanceof Error?failure.message:'Não foi possível enviar o comprovante.')
-    } finally {setSending(false)}
+    } finally {setSending(false);setUploadProgress('')}
   }
   const whatsAppMessage=`Olá! Enviei o comprovante do pagamento de ${event.name} (${formatDate(event.starts_at)}), em nome de ${userName}.`
   return <main className="page payment-page">
@@ -986,13 +1052,15 @@ function PaymentFlow({event,session,userName,ownerWhatsapp,onSubmit,onClose,onMi
         <button className="button primary full" onClick={onMine}>Ir para Meus eventos</button>
       </div>:<form className="form-stack proof-form" onSubmit={submit}>
         <label>Comentário opcional<textarea value={comment} onChange={e=>setComment(e.target.value)} maxLength={500} rows={3} placeholder="Ex.: paguei também pela Fulana" /></label>
-        <label>Comprovante (JPG, PNG, WEBP ou PDF, até 5 MB)<input ref={fileInputRef} type="file" accept=".jpg,.jpeg,.png,.webp,.pdf,image/jpeg,image/png,image/webp,application/pdf" onChange={e=>setFile(e.currentTarget.files?.[0]||null)} required /></label>
-        {file&&<div className="proof-preview">
-          {mimeForFile(file)==='application/pdf'?<iframe title="Prévia do comprovante PDF" src={previewUrl}/>:<img src={previewUrl} alt="Prévia do comprovante"/>}
-          <div><strong>{file.name}</strong><button type="button" className="text-button" onClick={()=>{setFile(null);if(fileInputRef.current)fileInputRef.current.value=''}}>Trocar arquivo</button></div>
-        </div>}
+        <label>Comprovantes (JPG, PNG, WEBP ou PDF; até 3 arquivos, 5 MB cada)<input ref={fileInputRef} type="file" multiple accept=".jpg,.jpeg,.png,.webp,.pdf,image/jpeg,image/png,image/webp,application/pdf" onChange={e=>addFiles(e.currentTarget.files)} /></label>
+        <p className="small-muted">Você pode anexar até 3 arquivos (15 MB no total). Arquivos escolhidos: {files.length} de {MAX_PAYMENT_PROOF_FILES}.</p>
+        {previews.length>0&&<div className="proof-preview-list">{previews.map(({file, url},index)=><div className="proof-preview" key={`${file.name}-${file.lastModified}-${index}`}>
+          {paymentProofMime(file)==='application/pdf'?<div className="proof-pdf-label">Documento PDF</div>:<img src={url} alt={`Prévia de ${file.name}`}/>}
+          <div><strong>{file.name}</strong><span>{(file.size/1024/1024).toFixed(2)} MB</span><button type="button" className="text-button danger-text" onClick={()=>setFiles(current=>current.filter((_,fileIndex)=>fileIndex!==index))}>Remover</button></div>
+        </div>)}</div>}
         {error&&<div className="alert alert-error" role="alert">{error}</div>}
-        <button className="button primary full" disabled={sending||remaining<=0}>{sending?'Enviando…':'Enviar comprovante e entrar na lista'}</button>
+        {uploadProgress&&<p className="small-muted" role="status">{uploadProgress}</p>}
+        <button className="button primary full" disabled={sending||remaining<=0||files.length===0}>{sending?'Enviando…':'Enviar comprovante e entrar na lista'}</button>
       </form>}
     </section>
   </main>
@@ -1040,7 +1108,7 @@ function EventDetail({detail,user,canExportReport,exportingReport,onExportReport
       {!participant&&r.payment_proof_comment&&<p className="payment-comment"><strong>Comentário:</strong> {r.payment_proof_comment}</p>}
       {!participant&&r.payment_proof_duplicate_hash&&<p className="duplicate-proof-warning">Atenção: arquivo igual a outro comprovante. Verifique manualmente.</p>}
       {!participant&&r.payment_proof_status&&r.payment_proof_status!=='removed'&&<div className="row-actions proof-actions">
-        <button className="button secondary small" onClick={()=>onProofView(r)}>Ver comprovante</button>
+        <button className="button secondary small" onClick={()=>onProofView(r)}>Ver comprovante{(r.payment_proof_file_count||1)>1?`s (${r.payment_proof_file_count})`:''}</button>
         {r.payment_proof_status==='pending'?<>
           <button className="button primary small" onClick={()=>onProofDecision(r,true)}>Aprovar</button>
           <button className="button danger small" onClick={()=>onProofDecision(r,false)}>Recusar</button>
