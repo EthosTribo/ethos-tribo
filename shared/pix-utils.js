@@ -33,7 +33,7 @@ export function createPixPayload({ key, amountCents, recipientName, recipientCit
   const additionalData = field('05', '***')
   const body = [
     field('00', '01'),
-    field('01', '12'),
+    field('01', '11'),
     field('26', merchantAccount),
     field('52', '0000'),
     field('53', '986'),

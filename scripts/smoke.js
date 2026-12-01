@@ -4,13 +4,14 @@ const occurrenceId = '00000000-0000-4000-8000-000000000001'
 const resourceId = '00000000-0000-4000-8000-000000000002'
 const invalidInvitationToken = 'smoke-invalid-invitation-token'
 const testSessionCookies = []
+const participantPassword = () => process.env.SMOKE_PERSON_PASSWORD || process.env.SMOKE_PERSON_PIN
 
 const routes = [
   ['GET', '/api/health'],
   ['GET', '/api/terms/current'],
   ['GET', '/api/me'],
   ['POST', '/api/signup', {}],
-  ['POST', '/api/login', { phone: '00000000000', pin: '000000' }],
+  ['POST', '/api/login', { phone: '00000000000', password: 'not-a-real-password' }],
   ['POST', '/api/organizer/login', { email: 'smoke@example.invalid', password: 'not-a-real-password' }],
   ['POST', '/api/invitations/accept', {}],
   ['GET', `/api/invitations/${invalidInvitationToken}`, undefined, true],
@@ -23,7 +24,7 @@ const routes = [
   ['POST', `/api/occurrences/${occurrenceId}/leave`, {}],
   ['POST', `/api/registrations/${resourceId}/notice-seen`, {}],
   ['PATCH', '/api/profile', {}],
-  ['PATCH', '/api/profile/pin', {}],
+  ['PATCH', '/api/profile/password', {}],
   ['GET', '/api/admin/events'],
   ['POST', '/api/admin/events', {}],
   ['GET', `/api/admin/occurrences/${resourceId}/report.xlsx`],
@@ -230,18 +231,20 @@ function requireStatus(result, statuses, label) {
 async function credentialedFlow(baseUrl) {
   const variables = [
     'SMOKE_PERSON_PHONE',
-    'SMOKE_PERSON_PIN',
     'SMOKE_ORGANIZER_EMAIL',
     'SMOKE_ORGANIZER_PASSWORD',
     'SMOKE_OCCURRENCE_ID'
   ]
   const supplied = variables.filter(name => process.env[name])
+  if (participantPassword()) supplied.push('SMOKE_PERSON_PASSWORD')
   if (supplied.length === 0) {
     console.log('SKIP fluxos autenticados: configure as variáveis SMOKE_* para habilitá-los.')
     return 0
   }
-  if (supplied.length !== variables.length) {
-    console.error(`FAIL fluxos autenticados: configure todas as variáveis ${variables.join(', ')}.`)
+  const missing = variables.filter(name => !process.env[name])
+  if (!participantPassword()) missing.push('SMOKE_PERSON_PASSWORD')
+  if (missing.length) {
+    console.error(`FAIL fluxos autenticados: configure todas as variáveis ${[...variables, 'SMOKE_PERSON_PASSWORD'].join(', ')}.`)
     return 1
   }
   if (!/^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(process.env.SMOKE_OCCURRENCE_ID)) {
@@ -252,7 +255,7 @@ async function credentialedFlow(baseUrl) {
   const missingConsentLogin = requireStatus(
     await request(baseUrl, 'POST', '/api/login', {
       phone: process.env.SMOKE_PERSON_PHONE,
-      pin: process.env.SMOKE_PERSON_PIN
+      password: participantPassword()
     }),
     [422],
     'Login de participante sem aceite'
@@ -265,7 +268,7 @@ async function credentialedFlow(baseUrl) {
   const personLogin = requireStatus(
     await request(baseUrl, 'POST', '/api/login', {
       phone: process.env.SMOKE_PERSON_PHONE,
-      pin: process.env.SMOKE_PERSON_PIN,
+      password: participantPassword(),
       termsAccepted: true,
       imageAuthorization: true
     }),
@@ -294,7 +297,7 @@ async function credentialedFlow(baseUrl) {
     await request(baseUrl, 'POST', '/api/signup', {
       name: 'Smoke consent test',
       phone: signupPhone,
-      pin: '123456',
+      password: 'Smoke-test!2026',
       termsAccepted: true,
       imageAuthorization: true
     }),
@@ -308,7 +311,7 @@ async function credentialedFlow(baseUrl) {
   try {
     if (!signupCookie) throw new Error('Cadastro com consentimentos: sessão de teste não retornada.')
     const loginWithoutConsent = requireStatus(
-      await request(baseUrl, 'POST', '/api/login', { phone: signupPhone, pin: '123456' }),
+      await request(baseUrl, 'POST', '/api/login', { phone: signupPhone, password: 'Smoke-test!2026' }),
       [422],
       'Login de participante de teste sem consentimento'
     )
@@ -318,7 +321,7 @@ async function credentialedFlow(baseUrl) {
     const signupLogin = requireStatus(
       await request(baseUrl, 'POST', '/api/login', {
         phone: signupPhone,
-        pin: '123456',
+        password: 'Smoke-test!2026',
         termsAccepted: true,
         imageAuthorization: true
       }),
@@ -501,17 +504,17 @@ async function closePermissionFlow(baseUrl) {
     'SMOKE_CLOSE_OWNER_EMAIL',
     'SMOKE_CLOSE_OWNER_PASSWORD',
     'SMOKE_PERSON_PHONE',
-    'SMOKE_PERSON_PIN',
     'SMOKE_CLOSE_OWNER_CREATED_EVENT_ID',
     'SMOKE_CLOSE_ADMIN_CREATED_EVENT_ID',
     'SMOKE_CLOSE_ADMIN_OWN_EVENT_ID'
   ]
   const missing = variables.filter(name => !process.env[name])
+  if (!participantPassword()) missing.push('SMOKE_PERSON_PASSWORD')
   if (missing.length) {
     console.error(`FAIL teste de encerramento: configure todas as variáveis ${variables.join(', ')}.`)
     return 1
   }
-  const eventIds = variables.slice(6).map(name => process.env[name])
+  const eventIds = variables.slice(5).map(name => process.env[name])
   if (eventIds.some(id => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) ||
       new Set(eventIds).size !== eventIds.length) {
     console.error('FAIL teste de encerramento: configure três IDs UUID de eventos de teste distintos.')
@@ -543,7 +546,7 @@ async function closePermissionFlow(baseUrl) {
   const personLogin = requireStatus(
     await request(baseUrl, 'POST', '/api/login', {
       phone: process.env.SMOKE_PERSON_PHONE,
-      pin: process.env.SMOKE_PERSON_PIN
+      password: participantPassword()
     }),
     [200],
     'Login de participante para teste de encerramento'
@@ -684,7 +687,7 @@ async function main() {
 
   for (const [label, path, body] of [
     ['Cadastro', '/api/signup', {}],
-    ['Login', '/api/login', { phone: '00000000000', pin: '000000' }]
+    ['Login', '/api/login', { phone: '00000000000', password: 'not-a-real-password' }]
   ]) {
     routeChecks++
     const result = await request(baseUrl, 'POST', path, body)

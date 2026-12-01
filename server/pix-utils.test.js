@@ -14,7 +14,7 @@ test('creates a static BR Code with the event amount and a valid CRC', () => {
     recipientCity: 'SAO PAULO'
   })
 
-  assert.ok(payload.startsWith('000201010212'))
+  assert.ok(payload.startsWith('000201010211'))
   assert.ok(payload.includes('5406123.45'))
   assert.ok(payload.includes('5802BR'))
   assert.ok(payload.includes('5911ETHOS TRIBO'))

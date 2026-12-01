@@ -46,6 +46,45 @@ test('counts paid reservations and pending proofs against only their occurrence'
   assert.equal(court.available_count, 0)
 })
 
+test('offers vacancies to the queue before showing them as available', () => {
+  const registrations = [
+    { id: 'confirmed', occurrence_id: 'court', person_id: 'person-1', situation: 'confirmed', payment: 'paid' },
+    { id: 'offered', occurrence_id: 'court', person_id: 'person-2', situation: 'waitlist', wait_position: 1, waitlist_offered_at: new Date().toISOString() },
+    { id: 'waiting', occurrence_id: 'court', person_id: 'person-3', situation: 'waitlist', wait_position: 2 }
+  ]
+  const court = withCounts({
+    id: 'court', seats: 2,
+    starts_at: new Date(Date.now() + 86400000).toISOString(),
+    cutoff_hours: 5
+  }, registrations, 'person-2', [])
+
+  assert.equal(court.confirmed_count, 1)
+  assert.equal(court.waiting_count, 2)
+  assert.equal(court.offered_count, 1)
+  assert.equal(court.has_waitlist, true)
+  assert.equal(court.available_count, 0)
+  assert.equal(court.my_waitlist_offered, true)
+})
+
+test('does not count a linked waitlist reservation twice against capacity', () => {
+  const registrations = [
+    { id: 'confirmed', occurrence_id: 'court', person_id: 'person-1', situation: 'confirmed', payment: 'pending' }
+  ]
+  const court = withCounts({
+    id: 'court', seats: 2,
+    starts_at: new Date(Date.now() + 86400000).toISOString(),
+    cutoff_hours: 5
+  }, registrations, 'person-1', [{
+    occurrence_id: 'court', person_id: 'person-1', registration_id: 'confirmed',
+    expires_at: new Date(Date.now() + 60000).toISOString()
+  }])
+
+  assert.equal(court.confirmed_count, 1)
+  assert.equal(court.reserved_count, 1)
+  assert.equal(court.available_count, 1)
+  assert.equal(court.my_reservation_expires_at !== undefined, true)
+})
+
 test('modality normalization folds case, accents, punctuation, and spacing', () => {
   const variants = [' Vôlei ', 'Volei', 'vôlei', 'Võlei']
     .map(normalizeModality)

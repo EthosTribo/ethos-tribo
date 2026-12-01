@@ -39,22 +39,31 @@ export function withCounts(occurrence, registrations, personId = null, reservati
   const registrationIds = new Set(currentRegistrations.map(registration => registration.id))
   const own = currentRegistrations.find(registration => registration.person_id === personId)
   const confirmedCount = currentRegistrations.filter(registration => registration.situation === 'confirmed').length
-  const reservedCount = reservations.filter(reservation =>
+  const activeReservations = reservations.filter(reservation =>
     reservation.occurrence_id === occurrence.id && new Date(reservation.expires_at).getTime() > Date.now()
-  ).length
+  )
+  const reservedCount = activeReservations.length
+  const unlinkedReservations = activeReservations.filter(reservation => !reservation.registration_id).length
+  const waitingRegistrations = currentRegistrations.filter(registration => registration.situation === 'waitlist')
+  const offeredCount = waitingRegistrations.filter(registration => registration.waitlist_offered_at).length
+  const ownReservation = activeReservations.find(reservation => reservation.person_id === personId)
   return {
     ...occurrence,
     confirmed_count: confirmedCount,
-    waiting_count: currentRegistrations.filter(registration => registration.situation === 'waitlist').length,
+    waiting_count: waitingRegistrations.length,
+    offered_count: offeredCount,
+    has_waitlist: waitingRegistrations.length > 0,
     paid_count: currentRegistrations.filter(registration => registration.situation === 'confirmed' && registration.payment === 'paid').length,
     awaiting_payment_count: proofs.filter(proof => registrationIds.has(proof.registration_id) && proof.status === 'pending').length,
     reserved_count: reservedCount,
     available_count: Number.isInteger(occurrence.seats)
-      ? Math.max(0, occurrence.seats - confirmedCount - reservedCount)
+      ? Math.max(0, occurrence.seats - confirmedCount - unlinkedReservations - offeredCount)
       : undefined,
     my_situation: own?.situation,
     my_wait_position: own?.wait_position,
+    my_waitlist_offered: Boolean(own?.waitlist_offered_at),
     my_payment: own?.payment,
+    my_reservation_expires_at: ownReservation?.expires_at,
     notice_seen: own?.notice_seen,
     closedForJoin: new Date(occurrence.starts_at).getTime() - Date.now() <= occurrence.cutoff_hours * 3600000
   }

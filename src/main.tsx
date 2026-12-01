@@ -1,7 +1,7 @@
 import React, { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { toDataURL } from 'qrcode'
-import { createPixPayload } from '../shared/pix-utils.js'
+import { isValidPersonPassword } from '../shared/person-password-utils.js'
+import { LOCATION_REFERENCE_GUIDANCE } from '../shared/location-copy.js'
 import './styles.css'
 
 type User = { id: string; name: string; phone?: string; email?: string; role?: 'owner' | 'admin'; kind: 'person' | 'organizer'; pinResetRequired?: boolean }
@@ -23,6 +23,8 @@ type EventItem = {
   payment_proof_status?: string; payment_proof_comment?: string; payment_proof_refusal_reason?: string
   payment_proof_resubmit_until?: string; my_situation?: string;
   my_wait_position?: number; my_payment?: string; closedForJoin?: boolean
+  has_waitlist?: boolean; offered_count?: number; my_waitlist_offered?: boolean
+  my_reservation_expires_at?: string
   occurrence_id?: string; notice_seen?: number; promoted_at?: string
   weekday?: number; start_time?: string; end_time?: string
   open?: boolean
@@ -32,12 +34,13 @@ type EventItem = {
 type Registration = {
   id: string; name: string; person_id: string; phone?: string; situation: string; payment: string;
   wait_position: number | null; notice_seen: number; promoted_at?: string
+  waitlist_offered_at?: string; waitlist_snoozed_at?: string
   payment_proof_status?: string; payment_proof_comment?: string
   payment_proof_refusal_reason?: string; payment_proof_resubmit_until?: string
   payment_proof_duplicate_hash?: boolean; payment_proof_file_name?: string; payment_proof_content_type?: string
 }
-type PaymentReservationRow = {id:string;person_id:string;name:string;expires_at:string}
-type OccurrenceDetail = { occurrence: EventItem; registrations: Registration[]; reservations:PaymentReservationRow[]; closedForJoin: boolean; ownerName: string; ownerWhatsapp: string }
+type PaymentReservationRow = {id:string;person_id:string;name:string;expires_at:string;registration_id?:string}
+type OccurrenceDetail = { occurrence: EventItem; registrations: Registration[]; reservations:PaymentReservationRow[]; my_reservation?:{id:string;expires_at:string;registration_id?:string}|null; closedForJoin: boolean; ownerName: string; ownerWhatsapp: string }
 type PaymentUpload = { uploadId: string; uploadUrl: string; token: string; expiresAt: string }
 type PaymentSession = {
   occurrenceId: string; registrationId?: string; reservationId?: string; expiresAt: string
@@ -393,6 +396,20 @@ function App() {
         setModal('payment-full')
         return
       }
+      if (failure instanceof ApiError && failure.code === 'WAITLIST_PRIORITY') {
+        try {
+          await api(`/occurrences/${encodeURIComponent(item.occurrence_id || item.id)}/join`, { method:'POST' })
+          notify('A lista de espera tem prioridade. Você entrou no final da fila.')
+          await refresh()
+        } catch (joinFailure) {
+          if (joinFailure instanceof ApiError && joinFailure.code === 'WAITLIST_AVAILABLE') {
+            await startPayment(item)
+            return
+          }
+          setError(joinFailure instanceof Error ? joinFailure.message : 'Não foi possível entrar na lista de espera.')
+        }
+        return
+      }
       setError(failure instanceof Error ? failure.message : 'Não foi possível iniciar o pagamento.')
     }
   }
@@ -404,12 +421,27 @@ function App() {
     return completed
   }
   function joinEvent(item:EventItem) {
-    if (item.price_cents > 0 && (item.available_count ?? 0) > 0) {
+    if (item.my_reservation_expires_at) {
       void startPayment(item)
       return
     }
-    void handle(() => api(`/occurrences/${encodeURIComponent(item.id)}/join`, { method:'POST' }),
-      item.price_cents > 0 ? 'Você entrou na lista de espera.' : 'Sua inscrição foi registrada!')
+    if (item.price_cents > 0 && (item.available_count ?? 0) > 0 && !item.has_waitlist) {
+      void startPayment(item)
+      return
+    }
+    void (async () => {
+      try {
+        await api(`/occurrences/${encodeURIComponent(item.id)}/join`, { method:'POST' })
+        notify(item.price_cents > 0 ? 'Você entrou na lista de espera.' : 'Sua inscrição foi registrada!')
+        await refresh()
+      } catch (failure) {
+        if (failure instanceof ApiError && failure.code === 'WAITLIST_AVAILABLE') {
+          void startPayment(item)
+          return
+        }
+        setError(failure instanceof Error ? failure.message : 'Não foi possível concluir a inscrição.')
+      }
+    })()
   }
   async function previewPaymentProof(registration:Registration) {
     try {
@@ -602,7 +634,7 @@ function App() {
         {event.payment_proof_status === 'rejected' && new Date(event.payment_proof_resubmit_until || 0).getTime() > Date.now() &&
           <button className="button secondary small" onClick={() => void startPayment(event,'resubmission')}>Reenviar comprovante</button>}
       </div>)}
-      {visibleMine.length ? <div className="event-grid">{visibleMine.map(event => <EventCard key={event.id} event={event} onOpen={() => void openEvent({...event,id:event.occurrence_id||event.id})} onJoin={() => {}} onLeave={() => { void openEvent({...event,id:event.occurrence_id||event.id}).then(() => setModal(event.my_payment==='paid'?'paid-leave':'leave')) }} person mine />)}</div>
+      {visibleMine.length ? <div className="event-grid">{visibleMine.map(event => <EventCard key={event.id} event={event} onOpen={() => void openEvent({...event,id:event.occurrence_id||event.id})} onJoin={() => { if(event.my_reservation_expires_at)void startPayment(event) }} onLeave={() => { void openEvent({...event,id:event.occurrence_id||event.id}).then(() => setModal(event.my_payment==='paid'?'paid-leave':'leave')) }} person mine />)}</div>
         : <EmptyState title={mineTab==='upcoming'?'Você não tem eventos próximos.':'Nenhum evento anterior por aqui.'} text={mineTab==='upcoming'?'Veja os próximos encontros e encontre sua turma.':'Quando um encontro passar, ele aparecerá nesta lista.'} action={mineTab==='upcoming'?<button className="button primary" onClick={() => setScreen('events')}>Ver eventos</button>:undefined} />}
     </main>}
 
@@ -613,9 +645,38 @@ function App() {
         exportingReport={exportingReportKey === `occurrence:${detail.occurrence.id}`}
         onExportReport={() => void exportOccurrenceReport(detail.occurrence.id)}
         onJoin={() => joinEvent(detail.occurrence)}
+        onAcceptOffer={() => void startPayment(detail.occurrence)}
         onLeave={() => { const r = detail.registrations.find(x => x.person_id === user.id); if (r?.payment === 'paid') setModal('paid-leave'); else setModal('leave') }}
         onPayment={(r, paid) => void handle(() => api(`/admin/registrations/${r.id}/payment`, { method: 'PATCH', body: { paid } }), paid ? 'Pagamento confirmado.' : 'Pagamento atualizado.')}
         onRemove={(r) => { setSelectedId(r.id); setModal('remove-registration') }}
+        onReserveWaitlist={r => {
+          const passesQueue = !r.waitlist_offered_at && detail.registrations.some(other =>
+            other.situation === 'waitlist' && !other.waitlist_snoozed_at
+              && (other.wait_position || 0) < (r.wait_position || 0)
+          )
+          const overridePriority = passesQueue && window.confirm(
+            `Esta ação vai passar ${r.name} à frente de pessoas com maior prioridade na fila. O override ficará registrado no histórico. Continuar?`
+          )
+          if (passesQueue && !overridePriority) return
+          void handle(() => api(`/admin/occurrences/${encodeURIComponent(detail.occurrence.id)}/waitlist/${encodeURIComponent(r.id)}/reserve`, {
+            method:'POST', body:{ overridePriority }
+          }), 'Reserva iniciada. A pessoa terá o prazo configurado para enviar o comprovante.')
+        }}
+        onCancelReservation={reservation => {
+          if (!window.confirm(`Cancelar a reserva de ${reservation.name}? A vaga será oferecida à próxima pessoa elegível da fila.`)) return
+          void handle(() => api(`/admin/payment-reservations/${encodeURIComponent(reservation.id)}`, {method:'DELETE'}),
+            'Reserva cancelada; a fila foi atualizada.')
+        }}
+        onMoveWaitlist={r => {
+          const position=Number(window.prompt(`Nova posição para ${r.name} (1–${detail.registrations.filter(entry=>entry.situation==='waitlist').length}):`,String(r.wait_position)))
+          if(!Number.isInteger(position)||position<1)return
+          const offersExist=detail.registrations.some(entry=>entry.situation==='waitlist'&&entry.waitlist_offered_at)
+          const warnings=[r.wait_position!==null&&position<r.wait_position?`${r.name} passará à frente de outras pessoas da fila.`:'',offersExist?'As ofertas atuais serão revogadas e recalculadas.':''].filter(Boolean)
+          if(warnings.length&&!window.confirm(`${warnings.join('\n')}\nA alteração será registrada no histórico. Continuar?`))return
+          void handle(()=>api(`/admin/registrations/${encodeURIComponent(r.id)}/wait-position`,{
+            method:'PATCH',body:{position}
+          }),'Ordem da lista atualizada.')
+        }}
         onProofView={r=>void previewPaymentProof(r)}
         onProofDecision={decidePaymentProof}
         onProofRemove={removePaymentProof}
@@ -623,7 +684,7 @@ function App() {
     </main>}
 
     {screen === 'payment' && paymentEvent && paymentSession && <PaymentFlow
-      event={paymentEvent} session={paymentSession} defaults={paymentDefaults}
+      event={paymentEvent} session={paymentSession}
       userName={user.name} ownerWhatsapp={paymentDefaults.ownerWhatsapp}
       onSubmit={submitPaymentProof}
       onClose={()=>{setPaymentSession(null);setScreen(paymentReturnScreen)}}
@@ -646,13 +707,13 @@ function App() {
     {organizer && (screen === 'create-event' || (screen === 'modalities' && modalityReturnScreen === 'create-event')) && <main className="page wide" hidden={screen === 'modalities'}><button className="back-button" onClick={() => setScreen('admin')}><Icon name="back" /> Voltar aos eventos</button><EventForm paymentDefaults={paymentDefaults} modalities={modalities} preferredModalityId={preferredModalityId} onManageModalities={() => openModalityManager('create-event')} onSubmit={async data => { if(await handle(() => api('/admin/events', { method: 'POST', body: data }), 'Evento publicado!')) setScreen('admin') }} /></main>}
     {organizer && editingEvent && (screen === 'edit-event' || (screen === 'modalities' && modalityReturnScreen === 'edit-event')) && <main className="page wide" hidden={screen === 'modalities'}><button className="back-button" onClick={() => setScreen('admin')}><Icon name="back" /> Voltar aos eventos</button><EventForm key={editingEvent.id} paymentDefaults={paymentDefaults} initial={editingEvent} modalities={modalities} preferredModalityId={preferredModalityId} onManageModalities={() => openModalityManager('edit-event')} onSubmit={async data => { if(await handle(() => api(`/admin/occurrences/${editingEvent.id}`, { method:'PATCH', body: data }), 'Evento atualizado!')) { setEditingEvent(null); setScreen('admin') } }} /></main>}
 
-    {organizer && screen === 'people' && <main className="page wide"><button className="back-button" onClick={() => setScreen('admin')}><Icon name="back" /> Voltar ao painel</button><div className="page-heading"><p className="eyebrow">Comunidade</p><h1>Pessoas</h1><p className="subheading">Os telefones aparecem apenas para organizadores.</p></div><label className="search-field"><Icon name="search" /><input value={search} onChange={e => setSearch(e.target.value)} placeholder="Buscar por nome ou telefone" /></label><div className="people-list">{visiblePeople.map(person => <div className="person-row" key={person.id}><div><strong>{person.name}</strong><span>{person.phone}</span></div><div className="button-row"><button className="button secondary small" onClick={() => void handle(async () => { const result = await api<{temporaryPin:string}>(`/admin/people/${person.id}/reset-pin`, { method:'POST' }); window.alert(`PIN temporário: ${result.temporaryPin}\\nCompartilhe com cuidado; a pessoa deve escolher um novo PIN.`) }, 'PIN redefinido.')}>Redefinir PIN</button><button className="button danger small" onClick={() => { setSelectedId(person.id); setModal('remove-person') }}>Remover</button></div></div>)}</div></main>}
+    {organizer && screen === 'people' && <main className="page wide"><button className="back-button" onClick={() => setScreen('admin')}><Icon name="back" /> Voltar ao painel</button><div className="page-heading"><p className="eyebrow">Comunidade</p><h1>Pessoas</h1><p className="subheading">Os telefones aparecem apenas para organizadores.</p></div><label className="search-field"><Icon name="search" /><input value={search} onChange={e => setSearch(e.target.value)} placeholder="Buscar por nome ou telefone" /></label><div className="people-list">{visiblePeople.map(person => <div className="person-row" key={person.id}><div><strong>{person.name}</strong><span>{person.phone}</span></div><div className="button-row"><button className="button secondary small" onClick={() => void handle(async () => { const result = await api<{temporaryPassword:string}>(`/admin/people/${person.id}/reset-pin`, { method:'POST' }); window.alert(`Senha temporária: ${result.temporaryPassword}\\nCompartilhe com cuidado; a pessoa deve escolher uma nova senha.`) }, 'Senha redefinida.')}>Redefinir senha</button><button className="button danger small" onClick={() => { setSelectedId(person.id); setModal('remove-person') }}>Remover</button></div></div>)}</div></main>}
 
-    {organizer && screen === 'history' && <main className="page wide"><button className="back-button" onClick={() => setScreen('admin')}><Icon name="back" /> Voltar ao painel</button><div className="page-heading"><p className="eyebrow">Transparência</p><h1>Histórico de ações</h1><p className="subheading">Ações sensíveis ficam registradas para consulta dos organizadores.</p></div><div className="history-list">{history.length ? history.map(item => <article className="history-item" key={item.id}><strong>{auditLabel(item.action)}</strong><p>{item.details?.reason || item.details?.file_name || item.details?.name || item.details?.email || (item.details?.source ? `${item.details.source} → ${item.details.target} (${item.details.event_count} eventos)` : item.target_kind)}</p><small>Por {item.actor_name} · {formatDate(item.created_at, { day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit' })}</small>{item.action === 'close_event_series' && item.details?.created_by_id && item.details.created_by_id !== item.actor_id && item.details.created_by_name && <small className="history-creator">Criado por {item.details.created_by_name}</small>}</article>) : <EmptyState title="Nenhuma ação registrada ainda." text="As ações importantes aparecerão aqui." />}</div></main>}
+    {organizer && screen === 'history' && <main className="page wide"><button className="back-button" onClick={() => setScreen('admin')}><Icon name="back" /> Voltar ao painel</button><div className="page-heading"><p className="eyebrow">Transparência</p><h1>Histórico de ações</h1><p className="subheading">Ações sensíveis ficam registradas para consulta dos organizadores.</p></div><div className="history-list">{history.length ? history.map(item => <article className="history-item" key={item.id}><strong>{auditLabel(item.action)}</strong><p>{item.details?.person_name || item.details?.reason || item.details?.file_name || item.details?.name || item.details?.email || (item.details?.source ? `${item.details.source} → ${item.details.target} (${item.details.event_count} eventos)` : item.target_kind)}{item.action === 'manual_waitlist_reservation' && item.details?.override_priority ? ' · passou à frente da fila' : ''}</p><small>Por {item.actor_name} · {formatDate(item.created_at, { day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit' })}</small>{item.action === 'close_event_series' && item.details?.created_by_id && item.details.created_by_id !== item.actor_id && item.details.created_by_name && <small className="history-creator">Criado por {item.details.created_by_name}</small>}</article>) : <EmptyState title="Nenhuma ação registrada ainda." text="As ações importantes aparecerão aqui." />}</div></main>}
 
-    {user.role === 'owner' && screen === 'organizers' && <main className="page wide"><button className="back-button" onClick={() => setScreen('admin')}><Icon name="back" /> Voltar ao painel</button><div className="admin-heading"><div><p className="eyebrow">Acesso da equipe</p><h1>Organizadores <span className="tag">Owner</span></h1></div><button className="button primary" onClick={() => setModal('invite')}><Icon name="plus" /> Convidar</button></div><p className="info-note">Admins gerenciam eventos, pagamentos e PINs, mas não criam nem removem outros admins.</p><div className="people-list">{organizers.map(item => <div className="person-row" key={item.id}><div><strong>{item.name} {item.role === 'owner' && <span className="tag">Owner</span>}</strong><span>{item.email}</span></div>{item.role !== 'owner' && <button className="button danger small" onClick={() => void handle(() => api(`/owner/organizers/${item.id}`, { method:'DELETE' }), 'Acesso removido.')}>Remover acesso</button>}</div>)}</div><h2 className="section-title">Convites pendentes</h2>{invitations.map(invite => <div className="person-row" key={invite.id}><div><strong>{invite.email}</strong><span>Expira em {formatDate(invite.expires_at)}</span></div><div className="button-row"><button className="button secondary small" onClick={async () => { try { const result=await api<{link:string}>('/owner/invitations',{method:'POST',body:{email:invite.email}}); setInviteLink(result.link); const list=await api<{invitations:typeof invitations}>('/owner/organizers'); setInvitations(list.invitations); setModal('invite-link') } catch(e) { setError(e instanceof Error?e.message:'Não foi possível gerar outro convite.') } }}>Reenviar</button><button className="button secondary small" onClick={() => void handle(() => api(`/owner/invitations/${invite.id}`, { method:'DELETE' }), 'Convite cancelado.')}>Cancelar</button></div></div>)}<SettingsForm initial={ownerSettings} onSave={async settings => { await handle(() => api('/owner/settings', { method:'PATCH', body:settings }), 'Configurações atualizadas.') }} /><button className="text-button underlined" onClick={() => setScreen('history')}>Ver histórico de ações</button></main>}
+    {user.role === 'owner' && screen === 'organizers' && <main className="page wide"><button className="back-button" onClick={() => setScreen('admin')}><Icon name="back" /> Voltar ao painel</button><div className="admin-heading"><div><p className="eyebrow">Acesso da equipe</p><h1>Organizadores <span className="tag">Owner</span></h1></div><button className="button primary" onClick={() => setModal('invite')}><Icon name="plus" /> Convidar</button></div><p className="info-note">Admins gerenciam eventos, pagamentos e senhas dos participantes, mas não criam nem removem outros admins.</p><div className="people-list">{organizers.map(item => <div className="person-row" key={item.id}><div><strong>{item.name} {item.role === 'owner' && <span className="tag">Owner</span>}</strong><span>{item.email}</span></div>{item.role !== 'owner' && <button className="button danger small" onClick={() => void handle(() => api(`/owner/organizers/${item.id}`, { method:'DELETE' }), 'Acesso removido.')}>Remover acesso</button>}</div>)}</div><h2 className="section-title">Convites pendentes</h2>{invitations.map(invite => <div className="person-row" key={invite.id}><div><strong>{invite.email}</strong><span>Expira em {formatDate(invite.expires_at)}</span></div><div className="button-row"><button className="button secondary small" onClick={async () => { try { const result=await api<{link:string}>('/owner/invitations',{method:'POST',body:{email:invite.email}}); setInviteLink(result.link); const list=await api<{invitations:typeof invitations}>('/owner/organizers'); setInvitations(list.invitations); setModal('invite-link') } catch(e) { setError(e instanceof Error?e.message:'Não foi possível gerar outro convite.') } }}>Reenviar</button><button className="button secondary small" onClick={() => void handle(() => api(`/owner/invitations/${invite.id}`, { method:'DELETE' }), 'Convite cancelado.')}>Cancelar</button></div></div>)}<SettingsForm initial={ownerSettings} onSave={async settings => { await handle(() => api('/owner/settings', { method:'PATCH', body:settings }), 'Configurações atualizadas.') }} /><button className="text-button underlined" onClick={() => setScreen('history')}>Ver histórico de ações</button></main>}
 
-    {user.kind === 'person' && screen === 'profile' && <Profile user={user} onSaveName={async name => { await handle(() => api('/profile', {method:'PATCH', body:{name} }), 'Perfil atualizado.'); setUser({...user,name}) }} onChangePin={async (currentPin,newPin) => { try { await api('/profile/pin', { method:'PATCH', body:{currentPin,newPin} }); notify('PIN alterado.'); setUser({...user,pinResetRequired:false}) } catch(e) { setError(e instanceof Error ? e.message : 'Não foi possível alterar o PIN.') } }} onLogout={() => void logout()} />}
+    {user.kind === 'person' && screen === 'profile' && <Profile user={user} onSaveName={async name => { await handle(() => api('/profile', {method:'PATCH', body:{name} }), 'Perfil atualizado.'); setUser({...user,name}) }} onChangePassword={async (currentPassword,newPassword) => { if(!isValidPersonPassword(newPassword)){setError('A senha deve ter pelo menos 6 caracteres, não pode ser apenas espaços e deve usar no máximo 72 bytes.');return} try { await api('/profile/password', { method:'PATCH', body:{currentPassword,newPassword} }); notify('Senha alterada.'); setUser({...user,pinResetRequired:false}) } catch(e) { setError(e instanceof Error ? e.message : 'Não foi possível alterar a senha.') } }} onLogout={() => void logout()} />}
 
     {!organizer && !user.pinResetRequired && screen !== 'payment' && <nav className="bottom-nav" aria-label="Navegação principal"><button className={screen === 'events' || screen === 'detail' ? 'selected' : ''} onClick={() => setScreen('events')}><Icon name="calendar" /><span>Eventos</span></button><button className={screen === 'mine' ? 'selected' : ''} onClick={() => setScreen('mine')}><Icon name="list" /><span>Meus eventos</span></button><button className={screen === 'profile' ? 'selected' : ''} onClick={() => setScreen('profile')}><Icon name="person" /><span>Perfil</span></button></nav>}
 
@@ -703,6 +764,11 @@ function AuthScreen({ onLogin }: { onLogin: (user: User) => void }) {
     const form = new FormData(event.currentTarget)
     const values = Object.fromEntries(form.entries())
     try {
+      if ((mode === 'signup' || mode === 'login') &&
+          (typeof values.password !== 'string' || !isValidPersonPassword(values.password))) {
+        setError('A senha deve ter pelo menos 6 caracteres, não pode ser apenas espaços e deve usar no máximo 72 bytes.')
+        return
+      }
       if (mode === 'invite') { await api('/invitations/accept', {method:'POST',body:{...values,token:inviteToken}}); const me = await api<{user:User}>('/me'); onLogin(me.user); return }
       const path = mode === 'organizer' ? '/organizer/login' : mode === 'signup' ? '/signup' : '/login'
       const body = mode === 'signup' || mode === 'login'
@@ -728,8 +794,7 @@ function AuthScreen({ onLogin }: { onLogin: (user: User) => void }) {
       {mode === 'signup' && <label>Nome completo<input name="name" autoComplete="name" required minLength={2} maxLength={100} /></label>}
       {(mode === 'signup' || mode === 'login') && <label>{mode === 'signup'?'Telefone (WhatsApp)':'Telefone'}<input name="phone" type="tel" inputMode="tel" autoComplete="tel" placeholder="(11) 99999-9999" value={phone} onChange={e=>setPhone(maskPhone(e.target.value))} required /></label>}
       {mode === 'organizer' && <><label>E-mail<input name="email" type="email" autoComplete="username" required /></label><label>Senha<input name="password" type="password" autoComplete="current-password" required /></label></>}
-      {mode === 'signup' && <label>PIN de 6 dígitos<input name="pin" type="password" inputMode="numeric" pattern="[0-9]{6}" maxLength={6} autoComplete="new-password" required /></label>}
-      {mode === 'login' && <label>PIN<input name="pin" type="password" inputMode="numeric" pattern="[0-9]{6}" maxLength={6} autoComplete="current-password" required /></label>}
+      {(mode === 'signup' || mode === 'login') && <label>Senha<input name="password" type="password" minLength={6} maxLength={72} autoComplete={mode === 'signup'?'new-password':'current-password'} required /><small className="small-muted">Mínimo de 6 caracteres; letras, números e símbolos são aceitos.</small></label>}
       {(mode === 'signup' || mode === 'login') && <div className="consent-group">
         <label className="consent-line"><input type="checkbox" name="termsAccepted" checked={termsAccepted} onChange={event => setTermsAccepted(event.target.checked)} required /><span>Li e aceito os <a href="/termos#termos-de-uso" target="_blank" rel="noreferrer">Termos de uso</a>.</span></label>
         <label className="consent-line"><input type="checkbox" name="imageAuthorization" checked={imageAuthorization} onChange={event => setImageAuthorization(event.target.checked)} required /><span>Autorizo o <a href="/termos#uso-de-imagem" target="_blank" rel="noreferrer">uso da minha imagem nos eventos</a>.</span></label>
@@ -737,7 +802,7 @@ function AuthScreen({ onLogin }: { onLogin: (user: User) => void }) {
       {mode === 'invite' && <><label>E-mail<input name="email" type="email" value={inviteEmail} readOnly required /></label><label>Nome completo<input name="name" autoComplete="name" required minLength={2} maxLength={100} /></label><label>Senha (mínimo 12 caracteres)<input name="password" type="password" minLength={12} autoComplete="new-password" required /></label><label>Confirme sua senha<input name="confirmPassword" type="password" minLength={12} autoComplete="new-password" required /></label></>}
       <button className="button primary full" disabled={busy || ((mode === 'signup' || mode === 'login') && !(termsAccepted && imageAuthorization))}>{busy ? 'Só um instante…' : mode === 'signup' ? 'Criar cadastro' : mode === 'organizer' ? 'Entrar (owner ou admin)' : mode === 'invite' ? 'Criar acesso' : 'Entrar'}</button>
     </form>
-    {mode === 'login' && <div className="info-note"><strong>Esqueceu o PIN?</strong><br />Fale com um organizador da Ethos Tribo. Ele redefine e você escolhe um novo.</div>}
+    {mode === 'login' && <div className="info-note"><strong>Esqueceu a senha?</strong><br />Fale com um organizador da Ethos Tribo para redefinir o acesso.</div>}
     <div className="auth-links">
       {mode === 'login' && <><button onClick={() => setMode('signup')}>Criar cadastro</button><button onClick={() => setMode('organizer')}>Acesso do organizador</button></>}
       {mode === 'signup' && <button onClick={() => setMode('login')}>Já tenho cadastro</button>}
@@ -811,21 +876,23 @@ function maskPhone(value:string) {
 }
 
 function EventCard({ event, onOpen, onJoin, onLeave, onEdit, person = false, mine = false, admin = false }: { event: EventItem; onOpen:()=>void; onJoin:()=>void; onLeave?:()=>void; onEdit?:()=>void; person?:boolean; mine?:boolean; admin?:boolean }) {
-  const lot = (event.available_count ?? event.seats - event.confirmed_count) <= 0
+  const lot = (event.available_count ?? event.seats - event.confirmed_count) <= 0 || Boolean(event.has_waitlist)
   const waitlisted = event.my_situation === 'waitlist'
+  const reserved = Boolean(event.my_reservation_expires_at)
   return <article className="event-card">
     <button className="card-open" onClick={onOpen} aria-label={`Ver ${event.name}`}>
       <div className="card-kicker"><span className="tag">{event.type === 'recorrente' ? 'Semanal' : 'Sazonal'}</span><span className="modality">{event.modality}</span></div>
       <h2>{event.name}</h2><p className="event-meta"><Icon name="calendar" /> {formatDate(event.starts_at)} · {timeRange(event)}</p>
       {(event.location || event.location_place_id) && <p className="event-meta"><Icon name="pin" /> {locationLabel(event)}</p>}
       <div className="card-stats"><strong>{event.confirmed_count} de {event.seats} vagas</strong><span>{money(event.price_cents)}</span></div>
-      {admin && <div className="admin-stats"><span>{event.paid_count} pagos</span><span>{event.awaiting_payment_count || 0} aguardando aprovação</span><span>{event.reserved_count || 0} reservadas</span><span>{event.available_count ?? Math.max(0,event.seats-event.confirmed_count)} vagas</span><span>{event.waiting_count} na espera</span></div>}
-      {waitlisted && <Badge type="wait">Espera · {event.my_wait_position}º</Badge>}
+      {admin && <div className="admin-stats"><span>{event.paid_count} pagos</span><span>{event.awaiting_payment_count || 0} aguardando aprovação</span><span>{event.reserved_count || 0} reservadas</span><span>{event.offered_count || 0} oferecidas à espera</span><span>{event.available_count ?? Math.max(0,event.seats-event.confirmed_count)} vagas</span><span>{event.waiting_count} na espera</span></div>}
+      {reserved && <Badge type="pending">Reserva até {formatDate(event.my_reservation_expires_at!,{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})}</Badge>}
+      {waitlisted && <Badge type="wait">Espera · {event.my_wait_position}º{event.my_waitlist_offered?' · vaga disponível':''}</Badge>}
       {event.my_situation === 'confirmed' && <Badge type={event.my_payment === 'paid' ? 'paid' : 'pending'}>{event.my_payment === 'paid' ? 'Pago' : 'Pendente'}</Badge>}
       {person && event.closedForJoin && !mine && !event.my_situation && <p className="closed-label">Inscrições encerradas</p>}
     </button>
-    {person && !mine && <div className="card-actions">{event.my_situation ? <button className="button secondary full" onClick={onOpen}>Ver lista</button> : event.closedForJoin ? <button className="button secondary full" disabled>Prazo encerrado</button> : <button className={`button ${lot ? 'secondary' : 'primary'} full`} onClick={onJoin}>{lot ? 'Entrar na lista de espera' : 'Quero participar'}</button>}</div>}
-    {mine && <div className="card-actions"><button className="button secondary full" onClick={onOpen}>Ver lista</button><button className="text-button" onClick={onLeave}>Desistir</button></div>}
+    {person && !mine && <div className="card-actions">{reserved ? <button className="button primary full" onClick={onJoin}>Continuar pagamento</button> : event.my_situation ? <button className="button secondary full" onClick={onOpen}>Ver lista</button> : event.closedForJoin ? <button className="button secondary full" disabled>Prazo encerrado</button> : <button className={`button ${lot ? 'secondary' : 'primary'} full`} onClick={onJoin}>{lot ? 'Entrar na lista de espera' : 'Quero participar'}</button>}</div>}
+    {mine && <div className="card-actions"><button className="button secondary full" onClick={onOpen}>Ver lista</button>{reserved&&<button className="button primary full" onClick={onJoin}>Continuar pagamento</button>}<button className="text-button" onClick={onLeave}>Desistir</button></div>}
     {admin && <div className="card-actions"><button className="button secondary full" onClick={onOpen}>Gerenciar lista</button><button className="text-button" onClick={onEdit}>Editar</button></div>}
   </article>
 }
@@ -835,8 +902,8 @@ function Badge({ type, children }: {type:'paid'|'pending'|'wait';children:React.
 }
 function EmptyState({ title, text, action }: { title:string;text:string;action?:React.ReactNode }) { return <div className="empty-state"><div className="empty-icon"><Icon name="empty" /></div><h2>{title}</h2><p>{text}</p>{action}</div> }
 
-function PaymentFlow({event,session,defaults,userName,ownerWhatsapp,onSubmit,onClose,onMine}:{
-  event:EventItem;session:PaymentSession;defaults:PaymentDefaults;userName:string;ownerWhatsapp:string
+function PaymentFlow({event,session,userName,ownerWhatsapp,onSubmit,onClose,onMine}:{
+  event:EventItem;session:PaymentSession;userName:string;ownerWhatsapp:string
   onSubmit:(uploadId:string,fileName:string,contentType:string,comment:string)=>Promise<{cleanupWarning:boolean}>
   onClose:()=>void;onMine:()=>void
 }) {
@@ -846,35 +913,13 @@ function PaymentFlow({event,session,defaults,userName,ownerWhatsapp,onSubmit,onC
   const [paymentCleanupWarning,setPaymentCleanupWarning]=useState(false)
   const [sending,setSending]=useState(false)
   const [error,setError]=useState('')
-  const [qrUrl,setQrUrl]=useState('')
-  const [qrError,setQrError]=useState('')
   const [remaining,setRemaining]=useState(Math.max(0,Math.ceil((new Date(session.expiresAt).getTime()-Date.now())/1000)))
   const fileInputRef=useRef<HTMLInputElement>(null)
   const previewUrl=useMemo(()=>file?URL.createObjectURL(file):'', [file])
-  const payload=useMemo(()=>{
-    try {
-      return createPixPayload({
-        key:session.pixKey,
-        amountCents:event.price_cents,
-        recipientName:defaults.recipientName,
-        recipientCity:defaults.recipientCity
-      })
-    } catch (failure) {
-      return ''
-    }
-  },[defaults.recipientCity,defaults.recipientName,event.price_cents,session.pixKey])
   useEffect(()=>{
     if(!previewUrl)return
     return ()=>URL.revokeObjectURL(previewUrl)
   },[previewUrl])
-  useEffect(()=>{
-    if(!payload){setQrUrl('');return}
-    let active=true
-    toDataURL(payload,{errorCorrectionLevel:'M',width:240,margin:1})
-      .then(url=>{if(active){setQrUrl(url);setQrError('')}})
-      .catch(()=>{if(active)setQrError('Não foi possível gerar o QR Code neste dispositivo.')})
-    return ()=>{active=false}
-  },[payload])
   useEffect(()=>{
     const timer=window.setInterval(()=>setRemaining(Math.max(0,Math.ceil((new Date(session.expiresAt).getTime()-Date.now())/1000))),1000)
     return ()=>window.clearInterval(timer)
@@ -932,10 +977,7 @@ function PaymentFlow({event,session,defaults,userName,ownerWhatsapp,onSubmit,onC
         <div><span className="eyebrow">Chave Pix do evento</span><p className="pix-key">{session.pixKey}</p></div>
         <button type="button" className="button secondary small" onClick={()=>void copy(session.pixKey,'Chave Pix')}>Copiar chave Pix</button>
       </div>
-      <label className="pix-copy-label">Pix Copia e Cola<textarea readOnly value={payload} rows={5} aria-label="Pix Copia e Cola"/></label>
-      <button type="button" className="button primary full" disabled={!payload} onClick={()=>void copy(payload,'Pix Copia e Cola')}>Copiar Pix Copia e Cola</button>
-      <details className="pix-qr"><summary>Mostrar QR Code (opcional)</summary>{qrUrl?<img src={qrUrl} alt="QR Code Pix do evento" width="240" height="240"/>:qrError?<p className="small-muted">{qrError}</p>:<p className="small-muted">Gerando QR Code…</p>}</details>
-      <div className="info-note">Copiar a chave, usar o Pix Copia e Cola ou ler o QR Code não confirma o pagamento. O organizador fará a aprovação manual após analisar o comprovante.</div>
+      <div className="info-note">Copiar a chave Pix não confirma o pagamento. O organizador fará a aprovação manual após analisar o comprovante.</div>
       {paymentDone ? <div className="payment-success">
         <strong>Comprovante enviado. Sua inscrição aguarda aprovação.</strong>
         {paymentCleanupWarning&&<p>O comprovante foi recebido, mas a limpeza de uma versão anterior está pendente. Avise o organizador.</p>}
@@ -956,19 +998,24 @@ function PaymentFlow({event,session,defaults,userName,ownerWhatsapp,onSubmit,onC
   </main>
 }
 
-function EventDetail({detail,user,canExportReport,exportingReport,onExportReport,onJoin,onLeave,onPayment,onRemove,onProofView,onProofDecision,onProofRemove,onClose}:{
-  detail:OccurrenceDetail;user:User;canExportReport:boolean;exportingReport:boolean;onExportReport:()=>void;onJoin:()=>void;onLeave:()=>void
+function EventDetail({detail,user,canExportReport,exportingReport,onExportReport,onJoin,onAcceptOffer,onLeave,onPayment,onRemove,onReserveWaitlist,onCancelReservation,onMoveWaitlist,onProofView,onProofDecision,onProofRemove,onClose}:{
+  detail:OccurrenceDetail;user:User;canExportReport:boolean;exportingReport:boolean;onExportReport:()=>void;onJoin:()=>void;onAcceptOffer:()=>void;onLeave:()=>void
   onPayment:(r:Registration,p:boolean)=>void;onRemove:(r:Registration)=>void
+  onReserveWaitlist:(r:Registration)=>void;onCancelReservation:(r:PaymentReservationRow)=>void;onMoveWaitlist:(r:Registration)=>void
   onProofView:(r:Registration)=>void;onProofDecision:(r:Registration,approved:boolean,reason?:string)=>void
   onProofRemove:(r:Registration)=>void;onClose:()=>void
 }) {
   const {occurrence:event,registrations}=detail
-  const people=registrations.filter(r=>r.situation==='confirmed')
+  const participant=user.kind==='person'
+  const reservedRegistrationIds=new Set([
+    ...detail.reservations.map(r=>r.registration_id),
+    detail.my_reservation?.registration_id
+  ].filter((id):id is string=>Boolean(id)))
+  const people=registrations.filter(r=>r.situation==='confirmed'&&!reservedRegistrationIds.has(r.id))
   const wait=registrations.filter(r=>r.situation==='waitlist')
   const own=registrations.find(r=>r.person_id===user.id)
   const paid=people.filter(r=>r.payment==='paid').length
-  const participant=user.kind==='person'
-  const lot=(event.available_count??event.seats-people.length)<=0
+  const lot=(event.available_count??event.seats-people.length)<=0||Boolean(event.has_waitlist)
   const cutoffTime=new Date(new Date(event.starts_at).getTime()-event.cutoff_hours*3600000).toISOString()
   const canChange=!detail.closedForJoin
   const statusLabel=(status?:string)=>status==='pending'?'Aguardando aprovação':status==='approved'?'Aprovado':status==='rejected'?'Recusado':status==='expired'?'Expirado':status||''
@@ -977,7 +1024,15 @@ function EventDetail({detail,user,canExportReport,exportingReport,onExportReport
     {user.kind==='organizer'&&<div className="detail-report-action"><ReportButton disabled={!canExportReport} loading={exportingReport} onClick={onExportReport} /></div>}
     <div className="detail-facts"><div><Icon name="calendar" /><span>{formatDate(event.starts_at)}<br/><strong>{timeRange(event)}</strong></span></div><div><Icon name="pin" /><span>{locationLabel(event)}{mapsSearchUrl(event)&&<a className="map-link" href={mapsSearchUrl(event)} target="_blank" rel="noreferrer">Abrir no Google Maps</a>}</span></div></div>
     <section className="pix-card"><div><span className="eyebrow">Contribuição</span><strong>{money(event.price_cents)}</strong></div><div><span className="eyebrow">Chave Pix</span><span className="pix-key">{event.pix_key||'Chave a informar pelo organizador'}</span></div>{event.pix_key&&<button className="copy-button" onClick={()=>void navigator.clipboard.writeText(event.pix_key).then(()=>alert('Chave Pix copiada.'))} aria-label="Copiar chave Pix"><Icon name="copy" /></button>}</section>
-    <div className="list-summary"><div><strong>Inscritos {people.length} de {event.seats}</strong><span>{paid} pagos · {event.awaiting_payment_count||0} aguardando aprovação · {event.reserved_count||0} reservadas · {event.available_count??Math.max(0,event.seats-people.length)} vagas disponíveis</span></div>{own&&<Badge type={own.situation==='waitlist'?'wait':own.payment==='paid'?'paid':'pending'}>{own.situation==='waitlist'?`Espera · ${own.wait_position}º`:own.payment==='paid'?'Pago':'Pendente'}</Badge>}</div>
+    <div className="list-summary"><div><strong>Inscritos {people.length} de {event.seats}</strong><span>{paid} pagos · {event.awaiting_payment_count||0} aguardando aprovação · {event.reserved_count||0} reservadas · {event.offered_count||0} oferecidas à espera · {event.available_count??Math.max(0,event.seats-people.length)} vagas disponíveis</span></div>{own&&<Badge type={own.situation==='waitlist'?'wait':own.payment==='paid'?'paid':'pending'}>{own.situation==='waitlist'?`Espera · ${own.wait_position}º`:own.payment==='paid'?'Pago':'Pendente'}</Badge>}</div>
+    {participant&&detail.my_reservation&&<div className="proof-status pending"><strong>Sua vaga está reservada até {formatDate(detail.my_reservation.expires_at,{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})}.</strong><p>Conclua o pagamento e envie o comprovante dentro desse prazo.</p></div>}
+    {participant&&own?.situation==='waitlist'&&<div className="info-note">
+      {own.waitlist_offered_at
+        ? <><strong>Uma vaga está disponível para você.</strong><br/>Aceite para iniciar a reserva e seguir para o pagamento. O prazo configurado começa após aceitar.</>
+        : own.waitlist_snoozed_at
+          ? <><strong>O prazo da sua reserva anterior terminou.</strong><br/>Para voltar à fila, desista desta posição e entre novamente; você será colocado no final.</>
+          : <><strong>Você está na posição {own.wait_position} da lista de espera.</strong><br/>Aguarde a liberação da vaga; a ação de pagamento será habilitada quando chegar sua vez.</>}
+    </div>}
     {participant&&own?.payment_proof_status&&<div className={`proof-status ${own.payment_proof_status}`}><strong>Comprovante: {statusLabel(own.payment_proof_status)}</strong>{own.payment_proof_refusal_reason&&<p>Motivo da recusa: {own.payment_proof_refusal_reason}</p>}{own.payment_proof_resubmit_until&&<p>Prazo para reenviar: {formatDate(own.payment_proof_resubmit_until,{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})}</p>}</div>}
     <section className="roster-section"><h2>Lista de inscritos</h2>    {people.length ? <ol className="roster">{people.map((r,index)=><li className={`registration-row${r.person_id===user.id?' is-you':''}`} key={r.id}>
       <span className="rank">{index+1}</span><span className="roster-name">{r.name}{r.person_id===user.id?' (você)':''}{!participant&&r.phone&&<small>{r.phone}</small>}</span>
@@ -996,10 +1051,10 @@ function EventDetail({detail,user,canExportReport,exportingReport,onExportReport
         <button className="text-button danger-text" onClick={()=>onRemove(r)}>Remover inscrito</button>
       </div>}
     </li>)}</ol>:<p className="small-muted">Ainda não há inscritos.</p>}</section>
-    {!participant&&detail.reservations.length>0&&<section className="roster-section"><h2>Vagas reservadas <span className="tag">{detail.reservations.length}</span></h2><ol className="roster">{detail.reservations.map(reservation=><li key={reservation.id}><span className="roster-name">{reservation.name}<small>Até {formatDate(reservation.expires_at,{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})}</small></span><Badge type="pending">Reservada</Badge></li>)}</ol></section>}
-    <section className="roster-section waiting-section"><h2>Lista de espera <span className="tag">{wait.length}</span></h2>{wait.length?<ol className="roster">{wait.map(r=><li key={r.id}><span className="rank">{r.wait_position}</span><span className="roster-name">{r.name}{r.person_id===user.id?' (você)':''}{!participant&&r.phone&&<small>{r.phone}</small>}</span><Badge type="wait">{r.wait_position}º da espera</Badge>{!participant&&<button className="text-button danger-text" onClick={()=>onRemove(r)}>Remover</button>}</li>)}</ol>:<p className="small-muted">Ainda não há pessoas na espera.</p>}</section>
+    {!participant&&detail.reservations.length>0&&<section className="roster-section"><h2>Vagas reservadas <span className="tag">{detail.reservations.length}</span></h2><ol className="roster">{detail.reservations.map(reservation=><li key={reservation.id}><span className="roster-name">{reservation.name}<small>Reservada; prazo até {formatDate(reservation.expires_at,{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})}</small></span><Badge type="pending">Aguardando pagamento</Badge><button className="button danger small" onClick={()=>onCancelReservation(reservation)}>Cancelar reserva</button></li>)}</ol></section>}
+    <section className="roster-section waiting-section"><h2>Lista de espera <span className="tag">{wait.length}</span></h2>{wait.length?<ol className="roster">{wait.map(r=><li key={r.id}><span className="rank">{r.wait_position}</span><span className="roster-name">{r.name}{r.person_id===user.id?' (você)':''}{!participant&&r.phone&&<small>{r.phone}</small>}</span><Badge type="wait">{r.waitlist_snoozed_at&&r.person_id===user.id?'Prazo expirou':r.waitlist_offered_at?'Vaga oferecida':`${r.wait_position}º da espera`}</Badge>{!participant&&<><button className="button secondary small" onClick={()=>onMoveWaitlist(r)}>Alterar posição</button>{event.price_cents>0&&<button className="button secondary small" onClick={()=>onReserveWaitlist(r)}>Iniciar reserva</button>}<button className="text-button danger-text" onClick={()=>onRemove(r)}>Remover</button></>}</li>)}</ol>:<p className="small-muted">Ainda não há pessoas na espera.</p>}</section>
     <div className="info-note"><strong>Inscrições e desistências até {event.cutoff_hours}h antes do início ({formatDate(cutoffTime,{weekday:'short',hour:'2-digit',minute:'2-digit'})}).</strong><br/>Fez o Pix? O organizador confirma seu pagamento e o status muda para Pago.</div>
-    {participant && <div className="sticky-action">{own ? own.payment==='paid'&&own.situation==='confirmed' ? <button className="button secondary full" onClick={onLeave}>Falar com o organizador para desistir</button> : <button className="button secondary full" disabled={!canChange} onClick={onLeave}>{canChange?'Desistir da vaga':'Prazo encerrado'}</button> : <button className="button primary full" disabled={!canChange} onClick={onJoin}>{!canChange?'Inscrições encerradas':lot?'Entrar na lista de espera':'Entrar na lista'}</button>}{!canChange&&<><small>As inscrições e desistências fecharam. Fale com um organizador se precisar de ajuda.</small>{detail.ownerWhatsapp&&<a className="text-button underlined" href={`https://wa.me/${detail.ownerWhatsapp}`} target="_blank" rel="noreferrer">Falar com um organizador no WhatsApp</a>}</>}</div>}
+    {participant && <div className="sticky-action">{own?.situation==='waitlist'&&own.waitlist_offered_at ? <button className="button primary full" disabled={!canChange} onClick={onAcceptOffer}>Aceitar vaga e ir para pagamento</button> : detail.my_reservation ? <button className="button primary full" onClick={onAcceptOffer}>Continuar pagamento · até {formatDate(detail.my_reservation.expires_at,{hour:'2-digit',minute:'2-digit'})}</button> : own ? own.payment==='paid'&&own.situation==='confirmed' ? <button className="button secondary full" onClick={onLeave}>Falar com o organizador para desistir</button> : <button className="button secondary full" disabled={!canChange} onClick={onLeave}>{canChange?'Desistir da vaga':'Prazo encerrado'}</button> : <button className="button primary full" disabled={!canChange} onClick={onJoin}>{!canChange?'Inscrições encerradas':lot?'Entrar na lista de espera':'Entrar na lista'}</button>}{!canChange&&<><small>As inscrições e desistências fecharam. Fale com um organizador se precisar de ajuda.</small>{detail.ownerWhatsapp&&<a className="text-button underlined" href={`https://wa.me/${detail.ownerWhatsapp}`} target="_blank" rel="noreferrer">Falar com um organizador no WhatsApp</a>}</>}</div>}
     {!participant&&<div className="info-note">Só o organizador altera o status de pagamento. O telefone aparece apenas aqui.</div>}
     {user.kind==='organizer'&&<button className="button danger full" onClick={()=>{const creator=event.created_by_name?`\nCriado por ${event.created_by_name}.`:'';if(confirm(`Encerrar “${event.name}”?${creator}\nAs próximas ocorrências não serão abertas.`))void onClose()}}>Encerrar evento</button>}
   </div>
@@ -1183,25 +1238,26 @@ function GoogleLocationField({initial}:{initial?:EventItem}) {
 
   return <>
     {mapsStatus !== 'unavailable' && mapsStatus !== 'error' && <div className="google-place-search"><strong>Buscar endereço no Google Maps</strong><div ref={searchRef} /></div>}
-    <label>Referência do local (opcional)<input
+    <label>Referência do local<input
       name="location"
       value={location}
       onChange={event => setLocation(event.target.value)}
       placeholder="Ex.: portão de encontro"
       maxLength={200}
       autoComplete="off"
+      required
     /></label>
     <input type="hidden" name="locationPlaceId" value={placeId} />
     {placeId && <p className="small-muted">Local do Google Maps vinculado. O nome e o endereço do Google não são armazenados.</p>}
-    {mapsStatus === 'unavailable' && <p className="small-muted">As sugestões do Google Maps não estão configuradas neste ambiente. Configure VITE_GOOGLE_MAPS_API_KEY no .env local ou nas variáveis da Vercel e reinicie o Vite/faça um novo deploy. Enquanto isso, você pode digitar a referência do local.</p>}
-    {mapsStatus === 'error' && <p className="small-muted">Não foi possível carregar as sugestões do Google Maps. Confira se Maps JavaScript API e Places API (New) estão ativadas e se a chave permite este domínio. Você ainda pode digitar a referência do local.</p>}
+    <p className="small-muted">{LOCATION_REFERENCE_GUIDANCE}</p>
+    {mapsStatus === 'error' && <p className="small-muted" role="status">Não foi possível carregar as sugestões agora. Digite o endereço completo fornecido no Google Maps.</p>}
     {locationError && <p className="small-muted" role="status">{locationError}</p>}
   </>
 }
 
-function Profile({user,onSaveName,onChangePin,onLogout}:{user:User;onSaveName:(name:string)=>Promise<void>;onChangePin:(current:string,next:string)=>Promise<void>;onLogout:()=>void}) {
-  const [name,setName]=useState(user.name);const[showPin,setShowPin]=useState(Boolean(user.pinResetRequired))
-  return <main className="page profile-page"><div className="profile-header"><div className="avatar">{user.name.split(' ').map(x=>x[0]).slice(0,2).join('').toUpperCase()}</div><h1>{user.name}</h1><p>{user.phone}</p></div>{user.pinResetRequired&&<div className="info-note"><strong>Escolha um novo PIN para continuar.</strong><br/>Um organizador redefiniu seu acesso. Use o PIN temporário que recebeu para criar um PIN pessoal.</div>}{!user.pinResetRequired&&<><form className="form-stack profile-form" onSubmit={e=>{e.preventDefault();void onSaveName(name)}}><label>Nome completo<input value={name} onChange={e=>setName(e.target.value)} required /></label><button className="button secondary full">Salvar alterações</button></form><div className="info-note">Seu nome aparece na lista dos eventos. O telefone é visível só para os organizadores. Para trocar o telefone, fale com um organizador.</div><button className="button secondary full" onClick={()=>setShowPin(!showPin)}>Alterar PIN</button></>}{showPin&&<form className="form-stack pin-form" onSubmit={e=>{e.preventDefault();const f=new FormData(e.currentTarget);void onChangePin(String(f.get('current')),String(f.get('next')))}}><label>PIN atual<input name="current" type="password" inputMode="numeric" pattern="[0-9]{6}" maxLength={6} required /></label><label>Novo PIN<input name="next" type="password" inputMode="numeric" pattern="[0-9]{6}" maxLength={6} required /></label><button className="button primary full">Salvar novo PIN</button></form>}{!user.pinResetRequired&&<><details className="privacy"><summary>Privacidade</summary><p>Seu telefone é usado para identificar seu cadastro e é visível somente aos organizadores. Seu nome e status de pagamento aparecem na lista do evento para a comunidade. Você pode pedir a remoção do cadastro a um organizador.</p></details><button className="button secondary full" onClick={onLogout}>Sair deste aparelho</button></>}</main>
+function Profile({user,onSaveName,onChangePassword,onLogout}:{user:User;onSaveName:(name:string)=>Promise<void>;onChangePassword:(current:string,next:string)=>Promise<void>;onLogout:()=>void}) {
+  const [name,setName]=useState(user.name);const[showPassword,setShowPassword]=useState(Boolean(user.pinResetRequired))
+  return <main className="page profile-page"><div className="profile-header"><div className="avatar">{user.name.split(' ').map(x=>x[0]).slice(0,2).join('').toUpperCase()}</div><h1>{user.name}</h1><p>{user.phone}</p></div>{user.pinResetRequired&&<div className="info-note"><strong>Escolha uma nova senha para continuar.</strong><br/>Um organizador redefiniu seu acesso. Use a senha temporária que recebeu para criar uma senha pessoal.</div>}{!user.pinResetRequired&&<><form className="form-stack profile-form" onSubmit={e=>{e.preventDefault();void onSaveName(name)}}><label>Nome completo<input value={name} onChange={e=>setName(e.target.value)} required /></label><button className="button secondary full">Salvar alterações</button></form><div className="info-note">Seu nome aparece na lista dos eventos. O telefone é visível só para os organizadores. Para trocar o telefone, fale com um organizador.</div><button className="button secondary full" onClick={()=>setShowPassword(!showPassword)}>Alterar senha</button></>}{showPassword&&<form className="form-stack pin-form" onSubmit={e=>{e.preventDefault();const f=new FormData(e.currentTarget);void onChangePassword(String(f.get('current')),String(f.get('next')))}}><label>Senha atual<input name="current" type="password" minLength={6} maxLength={72} autoComplete="current-password" required /></label><label>Nova senha<input name="next" type="password" minLength={6} maxLength={72} autoComplete="new-password" required /></label><p className="small-muted">Use pelo menos 6 caracteres. Letras, números, espaços e símbolos são aceitos.</p><button className="button primary full">Salvar nova senha</button></form>}{!user.pinResetRequired&&<><details className="privacy"><summary>Privacidade</summary><p>Seu telefone é usado para identificar seu cadastro e é visível somente aos organizadores. Seu nome e status de pagamento aparecem na lista do evento para a comunidade. Você pode pedir a remoção do cadastro a um organizador.</p></details><button className="button secondary full" onClick={onLogout}>Sair deste aparelho</button></>}</main>
 }
 
 function SettingsForm({initial,onSave}:{initial:{whatsapp:string;defaultPix:string;recipientName:string;recipientCity:string;reservationMinutes:number;retentionDays:number;resubmitHours:number};onSave:(settings:{whatsapp:string;defaultPix:string;recipientName:string;recipientCity:string;reservationMinutes:number;retentionDays:number;resubmitHours:number})=>Promise<void>}) {
@@ -1222,7 +1278,7 @@ function SettingsForm({initial,onSave}:{initial:{whatsapp:string;defaultPix:stri
   </form>
 }
 function Modal({title,children,onClose}:{title:string;children:React.ReactNode;onClose:()=>void}) {return <div className="modal-backdrop" role="presentation" onMouseDown={e=>{if(e.target===e.currentTarget)onClose()}}><section className="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><button className="modal-close" onClick={onClose} aria-label="Fechar"><Icon name="close"/></button><h2 id="modal-title">{title}</h2>{children}</section></div>}
-function auditLabel(action:string) {const labels:Record<string,string>={mark_paid:'Pagamento confirmado',mark_pending:'Pagamento desfeito',remove_registration:'Inscrição removida',reset_pin:'PIN redefinido',remove_person:'Pessoa removida',create_event:'Evento criado',close_event_series:'Série encerrada',export_modality_report:'Relatório de pagamentos exportado',export_occurrence_report:'Relatório do evento exportado',invite_organizer:'Organizador convidado',cancel_invitation:'Convite cancelado',remove_organizer:'Acesso de organizador removido',promote_waitlist:'Pessoa promovida da espera',submit_payment_proof:'Comprovante enviado',replace_payment_proof:'Comprovante trocado',approve_payment_proof:'Comprovante aprovado',reject_payment_proof:'Comprovante recusado',remove_payment_proof:'Comprovante removido',expire_payment_proof:'Comprovante removido pela retenção',create_modality:'Modalidade criada',rename_modality:'Modalidade renomeada',archive_modality:'Modalidade arquivada',reactivate_modality:'Modalidade reativada',merge_modalities:'Modalidades mescladas',delete_modality:'Modalidade excluída'};return labels[action]||action.replaceAll('_',' ')}
+function auditLabel(action:string) {const labels:Record<string,string>={mark_paid:'Pagamento confirmado',mark_pending:'Pagamento desfeito',remove_registration:'Inscrição removida',reset_pin:'Senha redefinida',change_password:'Senha alterada',remove_person:'Pessoa removida',create_event:'Evento criado',close_event_series:'Série encerrada',export_modality_report:'Relatório de pagamentos exportado',export_occurrence_report:'Relatório do evento exportado',invite_organizer:'Organizador convidado',cancel_invitation:'Convite cancelado',remove_organizer:'Acesso de organizador removido',promote_waitlist:'Pessoa promovida da espera',offer_waitlist_vacancy:'Vaga oferecida à lista de espera',accept_waitlist_offer:'Vaga aceita da lista de espera',manual_waitlist_reservation:'Reserva manual iniciada',revoke_waitlist_offer_override:'Oferta alterada por prioridade administrativa',reorder_waitlist:'Ordem da fila alterada',revoke_waitlist_offer_reordered:'Oferta recalculada após reordenação',cancel_payment_reservation:'Reserva cancelada',expire_payment_reservation:'Reserva expirada',submit_payment_proof:'Comprovante enviado',replace_payment_proof:'Comprovante trocado',approve_payment_proof:'Comprovante aprovado',reject_payment_proof:'Comprovante recusado',remove_payment_proof:'Comprovante removido',expire_payment_proof:'Comprovante removido pela retenção',create_modality:'Modalidade criada',rename_modality:'Modalidade renomeada',archive_modality:'Modalidade arquivada',reactivate_modality:'Modalidade reativada',merge_modalities:'Modalidades mescladas',delete_modality:'Modalidade excluída'};return labels[action]||action.replaceAll('_',' ')}
 
 const isTermsPage = location.pathname.replace(/\/+$/, '') === '/termos'
 createRoot(document.getElementById('root')!).render(<React.StrictMode>{isTermsPage ? <TermsPage /> : <App />}</React.StrictMode>)

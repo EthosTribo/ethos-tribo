@@ -30,3 +30,12 @@ test('rejects invalid location values and oversized place IDs', () => {
   assert.equal(normalizeLocation({ location: {}, locationPlaceId: '' }), null)
   assert.equal(normalizeLocation({ location: 'Local', locationPlaceId: 'p'.repeat(256) }), null)
 })
+
+test('requires a non-empty reference and rejects whitespace-only values', () => {
+  assert.equal(normalizeLocation({ location: '' }), null)
+  assert.equal(normalizeLocation({ location: '   ' }), null)
+  assert.equal(normalizeLocation({}), null)
+  assert.deepEqual(normalizeLocation({ location: 'Rua completa, 123' }), {
+    location: 'Rua completa, 123'
+  })
+})

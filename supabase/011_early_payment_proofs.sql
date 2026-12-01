@@ -687,3 +687,6 @@ grant execute on function public.submit_payment_proof(uuid, uuid, text, text, in
 grant execute on function public.decide_payment_proof(uuid, uuid, boolean, text) to service_role;
 grant execute on function public.remove_payment_proof(uuid, uuid) to service_role;
 grant execute on function public.update_payment_settings(uuid, text, text, text, text, integer, integer, integer) to service_role;
+
+grant all on table public.payment_reservations, public.payment_uploads, public.payment_proofs,
+  public.payment_upload_rate_limits, public.payment_storage_cleanup_queue to service_role;

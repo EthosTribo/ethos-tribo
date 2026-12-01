@@ -6,6 +6,7 @@ import { resolve } from 'node:path'
 import { createAuthClient, result, rpc, supabase } from './db.js'
 import { isValidModalityName, modalityDistance, normalizeModality, withCounts } from './event-utils.js'
 import { normalizeLocation } from './location-utils.js'
+import { isValidPersonPassword } from '../shared/person-password-utils.js'
 import { hasRequiredTermsConsent } from './terms-utils.js'
 import { inspectPaymentProof, safePaymentFileName } from './payment-file-utils.js'
 import { errorDetails, log } from './logger.js'
@@ -320,11 +321,13 @@ app.post('/api/logout', auth, wrap(async (req, res) => {
 app.post('/api/signup', wrap(async (req, res) => {
   const name = String(req.body.name || '').trim()
   const phone = normalizePhone(req.body.phone)
-  const pin = String(req.body.pin || '')
+  const password = req.body.password ?? req.body.pin
   if (!hasRequiredTermsConsent(req.body)) {
     return fail(res, 422, 'Leia e aceite os Termos de uso e autorize o uso de imagem para criar seu cadastro.', 'CONSENT_REQUIRED')
   }
-  if (name.length < 2 || name.length > 100 || !phone || !/^\d{6}$/.test(pin)) return fail(res, 400, 'Confira o nome, telefone e PIN de 6 dígitos.')
+  if (name.length < 2 || name.length > 100 || !phone || !isValidPersonPassword(password)) {
+    return fail(res, 400, 'Confira o nome, telefone e senha. A senha deve ter pelo menos 6 caracteres, não pode ser apenas espaços e deve usar no máximo 72 bytes.')
+  }
   const terms = await activeTerms()
   if (!terms) return fail(res, 503, 'Os termos vigentes ainda não estão configurados.', 'SERVICE_UNAVAILABLE')
   let person
@@ -332,7 +335,7 @@ app.post('/api/signup', wrap(async (req, res) => {
     const people = await rpc('create_person_with_terms', {
       p_name: name,
       p_phone: phone,
-      p_pin_hash: await bcrypt.hash(pin, 12),
+      p_pin_hash: await bcrypt.hash(password, 12),
       p_terms_version: terms.version,
       p_terms_accepted: true,
       p_image_authorization: true
@@ -340,7 +343,7 @@ app.post('/api/signup', wrap(async (req, res) => {
     person = people[0]
   } catch (error) {
     if (error.code === '23505') {
-      return fail(res, 409, 'Não foi possível criar o cadastro. Confira os dados ou entre com seu telefone e PIN.')
+      return fail(res, 409, 'Não foi possível criar o cadastro. Confira os dados ou entre com seu telefone e senha.')
     }
     throw error
   }
@@ -354,11 +357,15 @@ app.post('/api/login', wrap(async (req, res) => {
   if (!hasRequiredTermsConsent(req.body)) {
     return fail(res, 422, 'Leia e aceite os Termos de uso e autorize o uso de imagem para entrar.', 'CONSENT_REQUIRED')
   }
+  const password = req.body.password ?? req.body.pin
+  if (!isValidPersonPassword(password)) {
+    return fail(res, 400, 'Informe uma senha válida (mínimo 6 caracteres, não apenas espaços e máximo de 72 bytes).')
+  }
   const phone = normalizePhone(req.body.phone)
   const keys = loginKeys(`person:${phone}`, req.ip)
   if (await loginIsBlocked(keys)) return fail(res, 429, 'Muitas tentativas. Tente novamente em 10 minutos.')
   const person = phone && await result(supabase.from('people').select('*').eq('phone', phone).maybeSingle())
-  if (!person || !(await bcrypt.compare(String(req.body.pin || ''), person.pin_hash))) {
+  if (!person || !(await bcrypt.compare(password, person.pin_hash))) {
     if (await recordBadLogin(keys)) return fail(res, 429, 'Muitas tentativas. Tente novamente em 10 minutos.')
     logRequest(req, 'person.login.rejected')
     return fail(res, 401, 'Não encontramos esse cadastro, confira os dados.')
@@ -540,7 +547,7 @@ async function registrationsByOccurrence(occurrenceIds) {
 async function reservationsByOccurrence(occurrenceIds) {
   if (!occurrenceIds.length) return []
   return result(supabase.from('payment_reservations')
-    .select('id,occurrence_id,person_id,expires_at')
+    .select('id,occurrence_id,person_id,registration_id,expires_at')
     .eq('status', 'active').gt('expires_at', now()).in('occurrence_id', occurrenceIds))
 }
 
@@ -904,6 +911,7 @@ app.get('/api/occurrences/:id', auth, wrap(async (req, res) => {
       .eq('id', req.params.id).maybeSingle()))
   if (!occurrence) return fail(res, 404, 'Este evento não foi encontrado.')
   const { events: event, ...row } = occurrence
+  await rpc('advance_occurrence_waitlist', { p_occurrence_id: occurrence.id })
   const registrations = await occurrenceDetailQuery(req, 'registrations_for_occurrence',
     result(supabase.from('registrations').select('*')
       .eq('occurrence_id', occurrence.id).order('wait_position', { ascending: true, nullsFirst: true })
@@ -928,14 +936,22 @@ app.get('/api/occurrences/:id', auth, wrap(async (req, res) => {
     id: reservation.id,
     person_id: reservation.person_id,
     name: peopleById.get(reservation.person_id)?.name || 'Pessoa removida',
-    expires_at: reservation.expires_at
+    expires_at: reservation.expires_at,
+    registration_id: reservation.registration_id
   })) : []
+  const ownReservation = !organizer
+    ? reservations.find(reservation => reservation.person_id === req.user.id)
+    : null
   const rows = registrations.map((registration) => {
     const person = peopleById.get(registration.person_id)
     const proof = proofsById.get(registration.id)
     return {
       id: registration.id, situation: registration.situation, payment: registration.payment,
       wait_position: registration.wait_position, created_at: registration.created_at,
+      waitlist_offered_at: organizer || registration.person_id === req.user.id
+        ? registration.waitlist_offered_at : undefined,
+      waitlist_snoozed_at: organizer || registration.person_id === req.user.id
+        ? registration.waitlist_snoozed_at : undefined,
       promoted_at: registration.promoted_at, notice_seen: registration.notice_seen,
       name: person?.name || 'Pessoa removida', person_id: registration.person_id,
       ...(organizer ? {
@@ -972,39 +988,41 @@ app.get('/api/occurrences/:id', auth, wrap(async (req, res) => {
     },
     registrations: rows,
     reservations: reservationRows,
+    my_reservation: ownReservation
+      ? {
+          id: ownReservation.id,
+          expires_at: ownReservation.expires_at,
+          registration_id: ownReservation.registration_id
+        }
+      : null,
     closedForJoin: new Date(row.starts_at).getTime() - Date.now() <= row.cutoff_hours * 3600000,
     ownerName, ownerWhatsapp
   })
 }))
 
 async function createPaymentUpload(req, res, {
-  occurrenceId, reservationId = null, registrationId = null, rateLimit = true
+  occurrenceId, reservationId = null, registrationId = null
 }) {
-  if (rateLimit) {
-    const allowed = await rpc('consume_payment_upload_attempt', { p_person_id: req.user.id })
-    if (!allowed) {
-      fail(res, 429, 'Limite de envio atingido. Aguarde uma hora antes de tentar novamente.')
+  const storagePath = `${randomUUID()}/${randomUUID()}`
+  let upload
+  try {
+    ;[upload] = await rpc('create_payment_upload', {
+      p_occurrence_id: occurrenceId,
+      p_person_id: req.user.id,
+      p_storage_path: storagePath,
+      p_reservation_id: reservationId,
+      p_registration_id: registrationId
+    })
+  } catch (error) {
+    if (error?.message?.startsWith('Limite de envio atingido.')) {
+      fail(res, 429, error.message)
       return null
     }
+    throw error
   }
-
-  const storagePath = `${randomUUID()}/${randomUUID()}`
-  const [upload] = await rpc('create_payment_upload', {
-    p_occurrence_id: occurrenceId,
-    p_person_id: req.user.id,
-    p_storage_path: storagePath,
-    p_reservation_id: reservationId,
-    p_registration_id: registrationId
-  })
   const signed = await supabase.storage.from(PAYMENT_PROOF_BUCKET)
-    .createSignedUploadUrl(storagePath, { upsert: false })
-  if (signed.error) {
-    await result(supabase.from('payment_uploads').delete().eq('id', upload.upload_id))
-    if (reservationId) {
-      await result(supabase.from('payment_reservations').update({ status: 'cancelled' }).eq('id', reservationId))
-    }
-    throw new Error(signed.error.message)
-  }
+    .createSignedUploadUrl(upload.storage_path, { upsert: false })
+  if (signed.error) throw new Error(signed.error.message)
   const uploadUrl = new URL(
     signed.data.signedUrl.replace(/^\//, ''),
     `${process.env.SUPABASE_URL.replace(/\/+$/, '')}/storage/v1/`
@@ -1032,8 +1050,6 @@ app.post('/api/occurrences/:id/payment-reservation', auth, requirePerson, wrap(a
   if (!pixKey || !defaults.recipientName || !defaults.recipientCity) {
     return fail(res, 409, 'O pagamento ainda não está configurado. Fale com o organizador.')
   }
-  const allowed = await rpc('consume_payment_upload_attempt', { p_person_id: req.user.id })
-  if (!allowed) return fail(res, 429, 'Limite de envio atingido. Aguarde uma hora antes de tentar novamente.')
   let reservation
   try {
     [reservation] = await rpc('reserve_paid_occurrence', {
@@ -1043,10 +1059,19 @@ app.post('/api/occurrences/:id/payment-reservation', auth, requirePerson, wrap(a
     if (error?.message === 'EVENT_FULL') {
       return fail(res, 409, 'Evento lotado. Você pode entrar na lista de espera sem pagar.', 'EVENT_FULL')
     }
+    if (error?.message?.startsWith('Limite de envio atingido.')) {
+      return fail(res, 429, error.message)
+    }
+    if (error?.message === 'WAITLIST_PRIORITY') {
+      return fail(res, 409, 'A lista de espera tem prioridade. Entre nela para aguardar sua vez.', 'WAITLIST_PRIORITY')
+    }
+    if (error?.message === 'WAITLIST_NOT_ELIGIBLE') {
+      return fail(res, 409, 'Esta vaga ainda não foi liberada para sua conta.', 'WAITLIST_NOT_ELIGIBLE')
+    }
     throw error
   }
   const upload = await createPaymentUpload(req, res, {
-    occurrenceId: occurrence.id, reservationId: reservation.reservation_id, rateLimit: false
+    occurrenceId: occurrence.id, reservationId: reservation.reservation_id
   })
   if (!upload) return
   res.status(201).json({
@@ -1069,9 +1094,12 @@ app.post('/api/registrations/:id/proof-upload', auth, requirePerson, wrap(async 
   if (!pixKey || !defaults.recipientName || !defaults.recipientCity) {
     return fail(res, 409, 'O pagamento ainda não está configurado. Fale com o organizador.')
   }
+  const reservation = await result(supabase.from('payment_reservations')
+    .select('id').eq('occurrence_id', registration.occurrence_id).eq('person_id', req.user.id)
+    .eq('status', 'active').gt('expires_at', now()).maybeSingle())
   const upload = await createPaymentUpload(req, res, {
     occurrenceId: registration.occurrence_id,
-    registrationId: registration.id
+    ...(reservation ? { reservationId: reservation.id } : { registrationId: registration.id })
   })
   if (!upload) return
   res.status(201).json({ ...upload, pixKey })
@@ -1139,9 +1167,17 @@ app.post('/api/occurrences/:id/join', auth, requirePerson, wrap(async (req, res)
     .eq('id', req.params.id).maybeSingle())
   if (!occurrence) return fail(res, 404, 'Evento não encontrado.')
   if (occurrence.price_cents > 0) {
-    const [registration] = await rpc('join_paid_waitlist', {
-      p_occurrence_id: req.params.id, p_person_id: req.user.id
-    })
+    let registration
+    try {
+      ;[registration] = await rpc('join_paid_waitlist', {
+        p_occurrence_id: req.params.id, p_person_id: req.user.id
+      })
+    } catch (error) {
+      if (error?.message === 'WAITLIST_AVAILABLE') {
+        return fail(res, 409, 'Há uma vaga disponível. Continue para iniciar o pagamento.', 'WAITLIST_AVAILABLE')
+      }
+      throw error
+    }
     return res.status(201).json({ situation: registration?.situation })
   }
   const resultRows = await rpc('join_occurrence', {
@@ -1173,17 +1209,18 @@ app.patch('/api/profile', auth, requirePerson, wrap(async (req, res) => {
   res.json({ ok: true })
 }))
 
-app.patch('/api/profile/pin', auth, requirePerson, wrap(async (req, res) => {
+app.patch(['/api/profile/password', '/api/profile/pin'], auth, requirePerson, wrap(async (req, res) => {
   const person = await result(supabase.from('people').select('pin_hash').eq('id', req.user.id).single())
-  const currentPin = String(req.body.currentPin || '')
-  const newPin = String(req.body.newPin || '')
-  if (!(await bcrypt.compare(currentPin, person.pin_hash)) || !/^\d{6}$/.test(newPin)) {
-    return fail(res, 400, 'Confira o PIN atual e informe um novo PIN de 6 dígitos.')
+  const currentPassword = req.body.currentPassword ?? req.body.currentPin
+  const newPassword = req.body.newPassword ?? req.body.newPin
+  if (typeof currentPassword !== 'string' || !(await bcrypt.compare(currentPassword, person.pin_hash)) ||
+      !isValidPersonPassword(newPassword)) {
+    return fail(res, 400, 'Confira a senha atual e informe uma senha válida (mínimo 6 caracteres, não apenas espaços e máximo de 72 bytes).')
   }
   await result(supabase.from('people').update({
-    pin_hash: await bcrypt.hash(newPin, 12), pin_reset_required: false
+    pin_hash: await bcrypt.hash(newPassword, 12), pin_reset_required: false
   }).eq('id', req.user.id))
-  await recordAudit('person', req.user.id, 'change_pin', 'person', req.user.id)
+  await recordAudit('person', req.user.id, 'change_password', 'person', req.user.id)
   res.json({ ok: true })
 }))
 
@@ -1250,7 +1287,7 @@ app.post('/api/admin/events', auth, requireOrganizer, wrap(async (req, res) => {
     return fail(res, 400, 'O owner precisa configurar o nome do recebedor e a cidade antes de publicar eventos pagos.')
   }
   const location = normalizeLocation(input)
-  if (!location) return fail(res, 400, 'Informe um local válido ou selecione uma sugestão completa do Maps.')
+  if (!location) return fail(res, 400, 'Informe a referência completa do local (até 200 caracteres).')
   const event = await result(supabase.from('events').insert({
     name, modality_id: modality.id, type: input.type, weekday: recurring ? weekday : null,
     start_time: startTime, end_time: endTime, seats, price_cents: money(price),
@@ -1333,7 +1370,7 @@ app.patch('/api/admin/occurrences/:id', auth, requireOrganizer, wrap(async (req,
     return fail(res, 400, 'O owner precisa configurar o nome do recebedor e a cidade antes de publicar eventos pagos.')
   }
   const location = normalizeLocation(input)
-  if (!location) return fail(res, 400, 'Informe um local válido ou selecione uma sugestão completa do Maps.')
+  if (!location) return fail(res, 400, 'Informe a referência completa do local (até 200 caracteres).')
   const { events: event } = occurrence
   const updateOccurrence = await supabase.from('occurrences').update({
     ...times, seats, price_cents: money(price), pix_key: pixKey || await setting('default_pix'),
@@ -1444,6 +1481,40 @@ app.delete('/api/admin/registrations/:id', auth, requireOrganizer, wrap(async (r
   res.json({ ok: true, promoted: Boolean(promotedPersonId) })
 }))
 
+app.post('/api/admin/occurrences/:occurrenceId/waitlist/:registrationId/reserve', auth, requireOrganizer, wrap(async (req, res) => {
+  if (req.body.overridePriority !== undefined && typeof req.body.overridePriority !== 'boolean') {
+    return fail(res, 400, 'A confirmação para alterar a prioridade é inválida.')
+  }
+  const [reservation] = await rpc('reserve_waitlist_registration', {
+    p_registration_id: req.params.registrationId,
+    p_organizer_id: req.user.id,
+    p_override_priority: req.body.overridePriority === true
+  })
+  if (!reservation) return fail(res, 409, 'Não foi possível iniciar a reserva para esta pessoa.')
+  res.status(201).json({
+    reservationId: reservation.reservation_id,
+    expiresAt: reservation.expires_at
+  })
+}))
+
+app.delete('/api/admin/payment-reservations/:id', auth, requireOrganizer, wrap(async (req, res) => {
+  await rpc('cancel_payment_reservation', {
+    p_reservation_id: req.params.id,
+    p_organizer_id: req.user.id
+  })
+  res.json({ ok: true })
+}))
+
+app.patch('/api/admin/registrations/:id/wait-position', auth, requireOrganizer, wrap(async (req, res) => {
+  if (!Number.isInteger(req.body.position)) return fail(res, 400, 'Informe uma posição inteira da fila.')
+  await rpc('reorder_waitlist_registration', {
+    p_registration_id: req.params.id,
+    p_organizer_id: req.user.id,
+    p_new_position: req.body.position
+  })
+  res.json({ ok: true })
+}))
+
 app.get('/api/admin/people', auth, requireOrganizer, wrap(async (_req, res) => {
   const people = await result(supabase.from('people').select('id,name,phone,created_at,last_seen').order('name'))
   res.json({ people })
@@ -1452,12 +1523,12 @@ app.get('/api/admin/people', auth, requireOrganizer, wrap(async (_req, res) => {
 app.post('/api/admin/people/:id/reset-pin', auth, requireOrganizer, wrap(async (req, res) => {
   const person = await result(supabase.from('people').select('id').eq('id', req.params.id).maybeSingle())
   if (!person) return fail(res, 404, 'Pessoa não encontrada.')
-  const temporaryPin = String(randomInt(100000, 1000000))
+  const temporaryPassword = String(randomInt(100000, 1000000))
   await result(supabase.from('people').update({
-    pin_hash: await bcrypt.hash(temporaryPin, 12), pin_reset_required: true
+    pin_hash: await bcrypt.hash(temporaryPassword, 12), pin_reset_required: true
   }).eq('id', person.id))
   await recordAudit('organizer', req.user.id, 'reset_pin', 'person', person.id)
-  res.json({ temporaryPin })
+  res.json({ temporaryPassword })
 }))
 
 app.delete('/api/admin/people/:id', auth, requireOrganizer, wrap(async (req, res) => {
@@ -1486,6 +1557,7 @@ app.get('/api/internal/payment-proof-cleanup', wrap(async (req, res) => {
     return fail(res, 403, 'Acesso não autorizado.')
   }
 
+  const expiredReservations = await rpc('expire_payment_reservations', {})
   const proofs = await reportPages(() => supabase.from('payment_proofs')
     .select('id,registration_id,storage_path')
     .not('storage_path', 'is', null).order('submitted_at', { ascending: true }))
@@ -1542,9 +1614,13 @@ app.get('/api/internal/payment-proof-cleanup', wrap(async (req, res) => {
   await result(supabase.from('payment_reservations').update({ status: 'expired' })
     .eq('status', 'active').lte('expires_at', cleanedAt))
   logRequest(req, 'payment_proof.cleanup.completed', {
-    proofs: expiredProofs.length, uploads: expiredUploads.length, storageObjects: storagePaths.length
+    proofs: expiredProofs.length, uploads: expiredUploads.length,
+    reservations: expiredReservations, storageObjects: storagePaths.length
   })
-  res.json({ proofs: expiredProofs.length, uploads: expiredUploads.length, storageObjects: storagePaths.length })
+  res.json({
+    proofs: expiredProofs.length, uploads: expiredUploads.length,
+    reservations: expiredReservations, storageObjects: storagePaths.length
+  })
 }))
 
 app.get('/api/owner/organizers', auth, requireOwner, wrap(async (_req, res) => {

@@ -10,7 +10,7 @@ export function normalizeLocation(input) {
   const location = text(input.location, 200)
   const includesPlaceId = Object.hasOwn(input, 'locationPlaceId')
   const placeId = includesPlaceId ? text(input.locationPlaceId, 255) : ''
-  if (location === null || placeId === null) return null
+  if (location === null || !location || placeId === null) return null
   return {
     location,
     ...(includesPlaceId ? { location_place_id: placeId } : {})

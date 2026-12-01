@@ -141,7 +141,7 @@ input[readonly] { color: var(--tinta-2); background: #f7f6f1; }
 .detail-facts > div { display: flex; align-items: center; gap: 10px; color: var(--tinta-2); font-size: 14px; }
 .detail-facts .icon { color: var(--verde); }
 .detail-facts strong { color: var(--tinta); }
-.map-link { display: inline-block; margin-top: 5px; color: var(--verde); font-size: 13px; font-weight: 600; text-decoration: underline; }
+.map-link { display: block; width: fit-content; margin-top: 7px; color: var(--verde); font-size: 13px; font-weight: 600; text-decoration: underline; }
 .google-place-search { display: grid; gap: 7px; }
 .google-place-search strong { font-size: 13px; }
 .google-place-search gmp-place-autocomplete { display: block; width: 100%; min-height: 48px; }
@@ -290,10 +290,6 @@ input[readonly] { color: var(--tinta-2); background: #f7f6f1; }
 .reservation-clock.expired { color: var(--perigo); background: #f7e7e5; }
 .pix-payment-card { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 18px 0; padding: 14px; border: 1px solid var(--borda); border-radius: 13px; }
 .pix-payment-card .pix-key { margin: 4px 0 0; overflow-wrap: anywhere; }
-.pix-copy-label textarea { width: 100%; padding: 12px; border: 1px solid var(--borda-input); border-radius: 12px; color: var(--tinta); background: #fafaf8; font: 12px/1.5 ui-monospace,monospace; overflow-wrap: anywhere; resize: vertical; }
-.pix-qr { margin: 16px 0; text-align: center; }
-.pix-qr summary { width: max-content; margin: auto; color: var(--verde); font-size: 13px; font-weight: 600; cursor: pointer; }
-.pix-qr img { display: block; margin: 14px auto 0; max-width: 100%; }
 .payment-event-settings { display: grid; gap: 14px; margin: 6px 0; padding: 16px; border: 1px solid var(--borda); border-radius: 14px; }
 .payment-event-settings legend { padding: 0 6px; color: var(--verde); font-size: 14px; font-weight: 700; }
 .payment-event-settings p { margin: 0; color: var(--tinta-2); font-size: 12px; }

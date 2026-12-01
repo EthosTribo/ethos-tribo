@@ -1,0 +1,1 @@
+export const LOCATION_REFERENCE_GUIDANCE: string
