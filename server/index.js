@@ -12,6 +12,7 @@ import { inspectPaymentProof, safePaymentFileName, validatePaymentProofBatch } f
 import { MAX_PAYMENT_PROOF_FILES } from '../shared/payment-proof-limits.js'
 import { inspectEventImage } from './event-image-utils.js'
 import { MAX_EVENT_IMAGE_BYTES, MAX_EVENT_NOTES_LENGTH } from '../shared/event-image-limits.js'
+import { hasFirstAndLastName } from '../shared/person-name-utils.js'
 import { errorDetails, log } from './logger.js'
 
 const app = express()
@@ -329,6 +330,9 @@ app.post('/api/signup', wrap(async (req, res) => {
   const password = req.body.password ?? req.body.pin
   if (!hasRequiredTermsConsent(req.body)) {
     return fail(res, 422, 'Leia e aceite os Termos de uso e autorize o uso de imagem para criar seu cadastro.', 'CONSENT_REQUIRED')
+  }
+  if (!hasFirstAndLastName(name)) {
+    return fail(res, 400, 'Informe seu nome e sobrenome para criar o cadastro.')
   }
   if (name.length < 2 || name.length > 100 || !phone || !isValidPersonPassword(password)) {
     return fail(res, 400, 'Confira o nome, telefone e senha. A senha deve ter pelo menos 6 caracteres, não pode ser apenas espaços e deve usar no máximo 72 bytes.')
@@ -1380,6 +1384,7 @@ app.post('/api/registrations/:id/notice-seen', auth, requirePerson, wrap(async (
 
 app.patch('/api/profile', auth, requirePerson, wrap(async (req, res) => {
   const name = String(req.body.name || '').trim()
+  if (!hasFirstAndLastName(name)) return fail(res, 400, 'Informe seu nome e sobrenome.')
   if (name.length < 2 || name.length > 100) return fail(res, 400, 'Informe seu nome completo.')
   await result(supabase.from('people').update({ name }).eq('id', req.user.id))
   await recordAudit('person', req.user.id, 'update_profile', 'person', req.user.id)
