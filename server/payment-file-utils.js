@@ -1,4 +1,4 @@
-import { MAX_PAYMENT_PROOF_BYTES, MAX_PAYMENT_PROOF_FILES } from '../shared/payment-proof-limits.js'
+import { MAX_PAYMENT_PROOF_BYTES, MAX_PAYMENT_PROOF_FILES, MAX_PAYMENT_PROOF_TOTAL_BYTES } from '../shared/payment-proof-limits.js'
 
 const MIME_SIGNATURES = [
   { mime: 'image/jpeg', matches: bytes => bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff },
@@ -11,7 +11,7 @@ export { MAX_PAYMENT_PROOF_BYTES }
 
 export function inspectPaymentProof(buffer, declaredMime) {
   if (!Buffer.isBuffer(buffer) || buffer.length < 1 || buffer.length > MAX_PAYMENT_PROOF_BYTES) {
-    throw new RangeError('O comprovante deve ter até 5 MB.')
+    throw new RangeError('O comprovante deve ter até 10 MB.')
   }
   const actual = MIME_SIGNATURES.find(signature => signature.matches(buffer))
   if (!actual || actual.mime !== declaredMime) {
@@ -36,13 +36,13 @@ export function validatePaymentProofBatch(files) {
       throw new TypeError('Cada arquivo deve ser um JPG, PNG, WEBP ou PDF válido.')
     }
     if (!Number.isInteger(file.fileSize) || file.fileSize < 1 || file.fileSize > MAX_PAYMENT_PROOF_BYTES) {
-      throw new RangeError('Cada comprovante deve ter até 5 MB.')
+      throw new RangeError('Cada comprovante deve ter até 10 MB.')
     }
     uploadIds.add(file.uploadId)
     totalSize += file.fileSize
   }
-  if (totalSize > MAX_PAYMENT_PROOF_BYTES * MAX_PAYMENT_PROOF_FILES) {
-    throw new RangeError('O tamanho total dos comprovantes não pode ultrapassar 15 MB.')
+  if (totalSize > MAX_PAYMENT_PROOF_TOTAL_BYTES) {
+    throw new RangeError('O tamanho total dos comprovantes não pode ultrapassar 30 MB.')
   }
   return { totalSize }
 }

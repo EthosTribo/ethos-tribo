@@ -10,6 +10,8 @@ import { isValidPersonPassword } from '../shared/person-password-utils.js'
 import { hasRequiredTermsConsent } from './terms-utils.js'
 import { inspectPaymentProof, safePaymentFileName, validatePaymentProofBatch } from './payment-file-utils.js'
 import { MAX_PAYMENT_PROOF_FILES } from '../shared/payment-proof-limits.js'
+import { inspectEventImage } from './event-image-utils.js'
+import { MAX_EVENT_IMAGE_BYTES, MAX_EVENT_NOTES_LENGTH } from '../shared/event-image-limits.js'
 import { errorDetails, log } from './logger.js'
 
 const app = express()
@@ -21,6 +23,8 @@ const SESSION_DAYS = 365
 const REPORT_WARNING_THRESHOLD = 5000
 const PAYMENT_PROOF_BUCKET = 'payment-proofs'
 const PAYMENT_PROOF_URL_TTL_SECONDS = 300
+const EVENT_IMAGE_BUCKET = 'event-images'
+const EVENT_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp'])
 function requestPath(req) {
   const route = req.route?.path
   if (route) return `${req.baseUrl}${Array.isArray(route) ? route[0] : route}`
@@ -632,7 +636,7 @@ app.get('/api/events', auth, wrap(async (req, res) => {
     return withCounts({
       ...row, name: event.name, modality_id: event.modality_id,
       modality: event.modalities.name, modality_archived_at: event.modalities.archived_at,
-      type: event.type
+      type: event.type, image_url: eventImageUrl(row.image_path)
     }, registrations, req.user.kind === 'person' ? req.user.id : null, reservations, proofs)
   })
   res.json({ events })
@@ -911,7 +915,7 @@ app.get('/api/my-registrations', auth, requirePerson, wrap(async (req, res) => {
     return { ...withCounts({
       ...row, name: event.name, modality_id: event.modality_id,
       modality: event.modalities.name, modality_archived_at: event.modalities.archived_at,
-      type: event.type
+      type: event.type, image_url: eventImageUrl(row.image_path)
     }, counts, req.user.id, reservations, proofs), ...own, occurrence_id: row.id,
     payment_proof_status: proof?.status,
     payment_proof_comment: proof?.comment,
@@ -1000,7 +1004,7 @@ app.get('/api/occurrences/:id', auth, wrap(async (req, res) => {
     occurrence: {
       ...counted, name: event.name, modality_id: event.modality_id,
       modality: event.modalities.name, modality_archived_at: event.modalities.archived_at,
-      type: event.type, series_active: event.active,
+      type: event.type, series_active: event.active, image_url: eventImageUrl(row.image_path),
       ...(creator ? { created_by_name: creator.name } : {})
     },
     registrations: rows,
@@ -1061,6 +1065,48 @@ async function signedPaymentUpload(upload, storageApiKey) {
     storageApiKey,
     expiresAt: upload.expires_at
   }
+}
+
+function eventImageUrl(storagePath) {
+  if (!storagePath) return undefined
+  return supabase.storage.from(EVENT_IMAGE_BUCKET).getPublicUrl(storagePath).data.publicUrl
+}
+
+function isStagedEventImagePath(storagePath, organizerId) {
+  return typeof storagePath === 'string'
+    && new RegExp(`^staged/${organizerId}/[0-9a-f-]{36}$`, 'i').test(storagePath)
+}
+
+async function resolveEventImagePath(value, organizerId, existingPaths = []) {
+  if (value === undefined || value === null || value === '') return ''
+  if (typeof value !== 'string') return null
+  const storagePath = value.trim()
+  if (!storagePath) return ''
+  if (existingPaths.includes(storagePath)) return storagePath
+  if (!isStagedEventImagePath(storagePath, organizerId)) return null
+
+  const { data, error } = await supabase.storage.from(EVENT_IMAGE_BUCKET).download(storagePath)
+  if (error) throw new Error(`Não foi possível validar a foto do evento: ${error.message}`)
+  const buffer = Buffer.from(await data.arrayBuffer())
+  try {
+    inspectEventImage(buffer, data.type)
+  } catch (failure) {
+    if (failure instanceof RangeError || failure instanceof TypeError) return null
+    throw failure
+  }
+  return storagePath
+}
+
+async function cleanupUnusedEventImage(storagePath) {
+  if (!storagePath) return false
+  const [eventReferences, occurrenceReferences] = await Promise.all([
+    result(supabase.from('events').select('id').eq('image_path', storagePath).limit(1)),
+    result(supabase.from('occurrences').select('id').eq('image_path', storagePath).limit(1))
+  ])
+  if (eventReferences.length || occurrenceReferences.length) return false
+  const { error } = await supabase.storage.from(EVENT_IMAGE_BUCKET).remove([storagePath])
+  if (error) throw new Error(`Não foi possível limpar a foto não utilizada: ${error.message}`)
+  return true
 }
 
 async function enqueuePaymentStorageCleanup(storagePath) {
@@ -1369,15 +1415,44 @@ app.get('/api/admin/events', auth, requireOrganizer, wrap(async (_req, res) => {
     return withCounts({ ...row, event_id: event.id, name: event.name,
       modality_id: event.modality_id, modality: event.modalities.name,
       modality_archived_at: event.modalities.archived_at,
-      type: event.type, weekday: event.weekday, start_time: event.start_time, end_time: event.end_time },
+      type: event.type, weekday: event.weekday, start_time: event.start_time, end_time: event.end_time,
+      image_url: eventImageUrl(row.image_path) },
     registrations, null, reservations, proofs)
   })
   res.json({ events })
 }))
 
+app.post('/api/admin/event-images/upload', auth, requireOrganizer, wrap(async (req, res) => {
+  const contentType = req.body.contentType
+  if (!EVENT_IMAGE_TYPES.has(contentType)) return fail(res, 422, 'Escolha uma foto JPG, PNG ou WEBP.')
+  const storageApiKey = process.env.SUPABASE_ANON_KEY?.trim()
+  if (!storageApiKey) {
+    return fail(res, 503, 'O envio de fotos está indisponível. Peça ao owner para configurar o Supabase no servidor.')
+  }
+  const storagePath = `staged/${req.user.id}/${randomUUID()}`
+  const { data, error } = await supabase.storage.from(EVENT_IMAGE_BUCKET)
+    .createSignedUploadUrl(storagePath, { upsert: false })
+  if (error) throw new Error(error.message)
+  const uploadUrl = new URL(
+    data.signedUrl.replace(/^\//, ''),
+    `${process.env.SUPABASE_URL.replace(/\/+$/, '')}/storage/v1/`
+  ).toString()
+  res.status(201).json({ storagePath, uploadUrl, storageApiKey, maxFileSizeBytes: MAX_EVENT_IMAGE_BYTES })
+}))
+
+app.post('/api/admin/event-images/cleanup', auth, requireOrganizer, wrap(async (req, res) => {
+  const storagePath = req.body.storagePath
+  if (!isStagedEventImagePath(storagePath, req.user.id)) {
+    return fail(res, 422, 'A foto informada não pode ser removida.')
+  }
+  const removed = await cleanupUnusedEventImage(storagePath)
+  res.json({ ok: true, removed })
+}))
+
 app.post('/api/admin/events', auth, requireOrganizer, wrap(async (req, res) => {
   const input = req.body
   const name = String(input.name || '').trim()
+  const notes = typeof input.notes === 'string' ? input.notes.trim() : ''
   const modalityId = String(input.modality_id || '').trim()
   const startTime = normalizeTime(input.startTime)
   const endTime = normalizeTime(input.endTime)
@@ -1387,9 +1462,12 @@ app.post('/api/admin/events', auth, requireOrganizer, wrap(async (req, res) => {
   if (name.length < 2 || name.length > 120 || !modalityId ||
       !startTime || !endTime ||
       !Number.isInteger(seats) || seats < 1 || seats > 1000 || !Number.isInteger(cutoff) || cutoff < 0 || cutoff > 168 ||
-      !Number.isSafeInteger(money(price)) || price < 0 || !['recorrente', 'sazonal'].includes(input.type)) {
+      !Number.isSafeInteger(money(price)) || price < 0 || !['recorrente', 'sazonal'].includes(input.type) ||
+      notes.length > MAX_EVENT_NOTES_LENGTH || (input.notes !== undefined && typeof input.notes !== 'string')) {
     return fail(res, 400, 'Confira os dados do evento e tente novamente.')
   }
+  const imagePath = await resolveEventImagePath(input.imagePath, req.user.id)
+  if (imagePath === null) return fail(res, 422, 'A foto não é válida ou não pertence a este envio.')
   const recurring = input.type === 'recorrente'
   const weekday = Number(input.weekday)
   if (recurring && (!Number.isInteger(weekday) || weekday < 0 || weekday > 6)) return fail(res, 400, 'Escolha o dia da semana.')
@@ -1422,7 +1500,7 @@ app.post('/api/admin/events', auth, requireOrganizer, wrap(async (req, res) => {
   const event = await result(supabase.from('events').insert({
     name, modality_id: modality.id, type: input.type, weekday: recurring ? weekday : null,
     start_time: startTime, end_time: endTime, seats, price_cents: money(price),
-    pix_key: pixKey, ...location, cutoff_hours: cutoff,
+    pix_key: pixKey, ...location, cutoff_hours: cutoff, notes, image_path: imagePath,
     payment_reservation_minutes: reservationMinutes,
     proof_retention_days: proofRetentionDays,
     proof_resubmit_hours: proofResubmitHours
@@ -1430,7 +1508,8 @@ app.post('/api/admin/events', auth, requireOrganizer, wrap(async (req, res) => {
   try {
     await result(supabase.from('occurrences').insert({
       event_id: event.id, ...times, seats, price_cents: money(price),
-      pix_key: pixKey || await setting('default_pix'), ...location, cutoff_hours: cutoff,
+      pix_key: pixKey || await setting('default_pix'), ...location, cutoff_hours: cutoff, notes,
+      image_path: imagePath,
       payment_reservation_minutes: reservationMinutes,
       proof_retention_days: proofRetentionDays,
       proof_resubmit_hours: proofResubmitHours
@@ -1438,6 +1517,7 @@ app.post('/api/admin/events', auth, requireOrganizer, wrap(async (req, res) => {
     await recordAudit('organizer', req.user.id, 'create_event', 'event', event.id, { name, type: event.type })
   } catch (error) {
     await supabase.from('events').delete().eq('id', event.id)
+    if (imagePath) await cleanupUnusedEventImage(imagePath)
     throw error
   }
   res.status(201).json({ ok: true })
@@ -1445,11 +1525,12 @@ app.post('/api/admin/events', auth, requireOrganizer, wrap(async (req, res) => {
 
 app.patch('/api/admin/occurrences/:id', auth, requireOrganizer, wrap(async (req, res) => {
   const input = req.body
-  const occurrence = await result(supabase.from('occurrences').select('*,events!inner(id,name,modality_id,type,weekday,modalities!inner(archived_at))')
+  const occurrence = await result(supabase.from('occurrences').select('*,events!inner(id,name,modality_id,type,weekday,image_path,modalities!inner(archived_at))')
     .eq('id', req.params.id).maybeSingle())
   if (!occurrence) return fail(res, 404, 'Evento não encontrado.')
   if (occurrence.starts_at <= now()) return fail(res, 409, 'Ocorrências passadas ou já iniciadas não podem ser editadas.')
   const name = String(input.name || '').trim()
+  const notes = typeof input.notes === 'string' ? input.notes.trim() : ''
   const modalityId = String(input.modality_id || '').trim()
   const startTime = normalizeTime(input.startTime)
   const endTime = normalizeTime(input.endTime)
@@ -1466,6 +1547,7 @@ app.patch('/api/admin/occurrences/:id', auth, requireOrganizer, wrap(async (req,
     ...(!Number.isInteger(seats) || seats < 1 || seats > 1000 ? ['seats'] : []),
     ...(!Number.isInteger(cutoff) || cutoff < 0 || cutoff > 168 ? ['cutoffHours'] : []),
     ...(!Number.isSafeInteger(money(price)) || price < 0 ? ['price'] : []),
+    ...(notes.length > MAX_EVENT_NOTES_LENGTH || (input.notes !== undefined && typeof input.notes !== 'string') ? ['notes'] : []),
     ...(recurring && (!Number.isInteger(weekday) || weekday < 0 || weekday > 6) ? ['weekday'] : [])
   ]
   if (invalidFields.length) {
@@ -1502,10 +1584,15 @@ app.patch('/api/admin/occurrences/:id', auth, requireOrganizer, wrap(async (req,
   }
   const location = normalizeLocation(input)
   if (!location) return fail(res, 400, 'Informe a referência completa do local (até 200 caracteres).')
+  const oldImagePaths = [...new Set([occurrence.image_path, occurrence.events.image_path].filter(Boolean))]
+  const imagePath = input.imagePath === undefined
+    ? occurrence.image_path || ''
+    : await resolveEventImagePath(input.imagePath, req.user.id, oldImagePaths)
+  if (imagePath === null) return fail(res, 422, 'A foto não é válida ou não pertence a este envio.')
   const { events: event } = occurrence
   const updateOccurrence = await supabase.from('occurrences').update({
     ...times, seats, price_cents: money(price), pix_key: pixKey || await setting('default_pix'),
-    ...location, cutoff_hours: cutoff,
+    ...location, cutoff_hours: cutoff, notes, image_path: imagePath,
     payment_reservation_minutes: reservationMinutes,
     proof_retention_days: proofRetentionDays,
     proof_resubmit_hours: proofResubmitHours
@@ -1514,12 +1601,16 @@ app.patch('/api/admin/occurrences/:id', auth, requireOrganizer, wrap(async (req,
   const updateEvent = await supabase.from('events').update({
     name, modality_id: modality.id, weekday: recurring ? weekday : null,
     start_time: startTime, end_time: endTime,
-    seats, price_cents: money(price), pix_key: pixKey, ...location, cutoff_hours: cutoff,
+    seats, price_cents: money(price), pix_key: pixKey, ...location, cutoff_hours: cutoff, notes,
+    image_path: imagePath,
     payment_reservation_minutes: reservationMinutes,
     proof_retention_days: proofRetentionDays,
     proof_resubmit_hours: proofResubmitHours
   }).eq('id', event.id)
   if (updateEvent.error) throw new Error(updateEvent.error.message)
+  for (const oldPath of oldImagePaths) {
+    if (oldPath !== imagePath) await cleanupUnusedEventImage(oldPath)
+  }
   await recordAudit('organizer', req.user.id, 'edit_event', 'event', event.id, { occurrence_id: occurrence.id, name })
   res.json({ ok: true })
 }))

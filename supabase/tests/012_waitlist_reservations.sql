@@ -240,7 +240,7 @@ begin
       v_multi_primary_upload, v_multi_person,
       jsonb_build_array(
         jsonb_build_object('upload_id', v_multi_primary_upload, 'file_name', 'first.png',
-          'content_type', 'image/png', 'file_size', 5242881, 'sha256', repeat('b', 64),
+          'content_type', 'image/png', 'file_size', 10485761, 'sha256', repeat('b', 64),
           'duplicate_hash', false),
         jsonb_build_object('upload_id', v_multi_extra_upload, 'file_name', 'second.png',
           'content_type', 'image/png', 'file_size', 100, 'sha256', repeat('c', 64),

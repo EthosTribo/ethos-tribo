@@ -65,6 +65,10 @@ test('workbook reports local dates, payment counts, waitlist, and literal text p
 
   assert.equal(worksheet.getCell('A2').value, 'Relatório gerado em: 20/11/2026 10:30')
   assert.equal(worksheet.getCell('A3').value, 'Data e horário do evento: 01/12/2026 19:00')
+  assert.equal(worksheet.getCell('B5').value, 'Pagamentos confirmados')
+  assert.equal(worksheet.getCell('C5').value, 'Pendentes')
+  assert.equal(worksheet.getCell('A8').value, 'AGUARDANDO PAGAMENTO')
+  assert.equal(worksheet.getCell('A13').value, 'PAGAMENTOS CONFIRMADOS')
   assert.equal(worksheet.getCell('A6').value.result, 3)
   assert.equal(worksheet.getCell('A6').value.formula, 'SUM(B6:C6,H6)')
   assert.equal(worksheet.getCell('B6').value.result, 1)
@@ -86,7 +90,7 @@ test('workbook reports local dates, payment counts, waitlist, and literal text p
   assert.equal(worksheet.getCell('D15').numFmt, 'dd/mm/yyyy hh:mm')
   assert.equal(worksheet.getCell('E15').numFmt, 'dd/mm/yyyy hh:mm')
   assert.equal(worksheet.getCell('A20').value, 1)
-  assert.equal(worksheet.getCell('B20').value, 'Pessoa em espera')
+  assert.equal(worksheet.getCell('B20').value, 'Pessoa espera')
   assert.equal(worksheet.views[0].state, 'frozen')
   assert.equal(worksheet.pageSetup.paperSize, 9)
   assert.equal(worksheet.pageSetup.orientation, 'portrait')
@@ -147,4 +151,25 @@ test('unpaid registrations are oldest-first and the waitlist follows its positio
   assert.equal(worksheet.getCell('B11').value, '=HYPERLINK("https://example.invalid","Pessoa")')
   assert.equal(worksheet.getCell('A21').value, 1)
   assert.equal(worksheet.getCell('A22').value, 2)
+})
+
+test('free event reports show confirmed participants without unpaid payment sections', async () => {
+  const free = occurrence({
+    registrations: [{
+      ...registrations[0],
+      person: { name: 'Ana Maria de Souza', phone: '0011223344' }
+    }]
+  })
+  free.price_cents = 0
+  const workbook = await loadReport([free])
+  const worksheet = workbook.worksheets[0]
+
+  assert.equal(worksheet.getCell('B5').value, 'Confirmados')
+  assert.equal(worksheet.getCell('C5').value, 'Não se aplica')
+  assert.equal(worksheet.getCell('A8').value, 'PAGAMENTO NÃO SE APLICA')
+  assert.equal(worksheet.getCell('A13').value, 'INSCRIÇÕES CONFIRMADAS')
+  assert.equal(worksheet.getCell('B15').value, 'Ana Souza')
+  assert.equal(worksheet.getCell('B6').value.result, 1)
+  assert.equal(worksheet.getCell('C6').value.result ?? 0, 0)
+  assert.equal(worksheet.getCell('E6').value.result ?? 0, 0)
 })

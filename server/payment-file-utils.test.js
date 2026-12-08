@@ -16,8 +16,8 @@ test('accepts supported file signatures only when the declared MIME matches', ()
 })
 
 test('rejects empty and oversized proof files', () => {
-  assert.throws(() => inspectPaymentProof(Buffer.alloc(0), 'image/jpeg'), /até 5 MB/)
-  assert.throws(() => inspectPaymentProof(Buffer.alloc(MAX_PAYMENT_PROOF_BYTES + 1), 'image/jpeg'), /até 5 MB/)
+  assert.throws(() => inspectPaymentProof(Buffer.alloc(0), 'image/jpeg'), /até 10 MB/)
+  assert.throws(() => inspectPaymentProof(Buffer.alloc(MAX_PAYMENT_PROOF_BYTES + 1), 'image/jpeg'), /até 10 MB/)
 })
 
 test('sanitizes proof file names without interpreting markup', () => {
@@ -28,7 +28,8 @@ test('sanitizes proof file names without interpreting markup', () => {
 
 test('shares supported formats and per-file limits with the multi-file flow', () => {
   assert.equal(MAX_PAYMENT_PROOF_FILES, 3)
-  assert.equal(MAX_PAYMENT_PROOF_TOTAL_BYTES, 15 * 1024 * 1024)
+  assert.equal(MAX_PAYMENT_PROOF_BYTES, 10 * 1024 * 1024)
+  assert.equal(MAX_PAYMENT_PROOF_TOTAL_BYTES, 30 * 1024 * 1024)
   assert.equal(paymentProofMime({ name: 'pagamento.JPG', type: '' }), 'image/jpeg')
   assert.equal(paymentProofMime({ name: 'recibo.pdf', type: 'application/pdf' }), 'application/pdf')
   assert.equal(paymentProofMime({ name: 'arquivo.exe', type: '' }), '')
@@ -44,5 +45,5 @@ test('validates single and multiple payment proof batches and rejects unsafe lim
   assert.throws(() => validatePaymentProofBatch([file('one'), file('two'), file('three'), file('four')]), /1 a 3/)
   assert.throws(() => validatePaymentProofBatch([file('same'), file('same')]), /arquivos diferentes/)
   assert.throws(() => validatePaymentProofBatch([file('bad', 100, 'application/x-executable')]), /JPG, PNG, WEBP ou PDF/)
-  assert.throws(() => validatePaymentProofBatch([file('large', MAX_PAYMENT_PROOF_BYTES + 1)]), /até 5 MB/)
+  assert.throws(() => validatePaymentProofBatch([file('large', MAX_PAYMENT_PROOF_BYTES + 1)]), /até 10 MB/)
 })

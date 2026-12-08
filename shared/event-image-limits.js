@@ -1,0 +1,2 @@
+export const MAX_EVENT_IMAGE_BYTES = 5 * 1024 * 1024
+export const MAX_EVENT_NOTES_LENGTH = 500

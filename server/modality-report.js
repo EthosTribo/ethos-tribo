@@ -1,4 +1,5 @@
 import ExcelJS from 'exceljs'
+import { eventDisplayName } from '../shared/person-name-utils.js'
 
 const TIME_ZONE = 'America/Sao_Paulo'
 
@@ -116,8 +117,9 @@ function createOccurrenceSheet(workbook, modality, occurrence, generatedAt, used
   const confirmed = registrations
     .filter(registration => registration.situation === 'confirmed')
     .sort((left, right) => left.created_at.localeCompare(right.created_at))
-  const pending = confirmed.filter(registration => registration.payment !== 'paid')
-  const paid = confirmed.filter(registration => registration.payment === 'paid')
+  const isFree = occurrence.price_cents === 0
+  const pending = isFree ? [] : confirmed.filter(registration => registration.payment !== 'paid')
+  const paid = isFree ? confirmed : confirmed.filter(registration => registration.payment === 'paid')
   const waitlist = registrations
     .filter(registration => registration.situation === 'waitlist')
     .sort((left, right) => left.wait_position - right.wait_position)
@@ -138,7 +140,8 @@ function createOccurrenceSheet(workbook, modality, occurrence, generatedAt, used
   worksheet.getCell('A3').font = { color: { argb: 'FF4A505A' }, size: 11 }
 
   const summaryLabels = [
-    'Total de inscritos', 'Pagos', 'Pendentes', 'Valor por pessoa',
+    'Total de inscritos', isFree ? 'Confirmados' : 'Pagamentos confirmados',
+    isFree ? 'Não se aplica' : 'Pendentes', 'Valor por pessoa',
     'Total arrecadado', 'Total pendente', 'Vagas', 'Lista de espera'
   ]
   summaryLabels.forEach((label, index) => {
@@ -150,27 +153,27 @@ function createOccurrenceSheet(workbook, modality, occurrence, generatedAt, used
   })
 
   const pendingHeaderRow = 9
-  addSectionTitle(worksheet, 8, 'NÃO PAGARAM', 'FFFCE4D6', 'FF7F2704')
+  addSectionTitle(worksheet, 8, isFree ? 'PAGAMENTO NÃO SE APLICA' : 'AGUARDANDO PAGAMENTO', 'FFFCE4D6', 'FF7F2704')
   const pendingRange = addTable(worksheet, {
     name: `Pending${sheetIndex}`,
     headerRow: pendingHeaderRow,
     headers: ['Nº', 'Nome', 'Telefone', 'Data da inscrição'],
     rows: pending.map((registration, index) => [
-      index + 1, registration.person.name, registration.person.phone, new Date(registration.created_at)
+      index + 1,       eventDisplayName(registration.person.name), registration.person.phone, new Date(registration.created_at)
     ]),
     headerColor: 'FFF4B183',
     headerFontColor: 'FF7F2704'
   })
 
   const paidTitleRow = pendingRange.lastRow + 3
-  addSectionTitle(worksheet, paidTitleRow, 'PAGARAM', 'FF1B4F1F', 'FFFFFFFF')
+  addSectionTitle(worksheet, paidTitleRow, isFree ? 'INSCRIÇÕES CONFIRMADAS' : 'PAGAMENTOS CONFIRMADOS', 'FF1B4F1F', 'FFFFFFFF')
   const paidRange = addTable(worksheet, {
     name: `Paid${sheetIndex}`,
     headerRow: paidTitleRow + 1,
     headers: ['Nº', 'Nome', 'Telefone', 'Data da inscrição', 'Data do pagamento'],
     rows: paid.map((registration, index) => [
       index + 1,
-      registration.person.name,
+      eventDisplayName(registration.person.name),
       registration.person.phone,
       new Date(registration.created_at),
       registration.paid_at ? new Date(registration.paid_at) : null
@@ -187,7 +190,7 @@ function createOccurrenceSheet(workbook, modality, occurrence, generatedAt, used
     headers: ['Posição', 'Nome', 'Telefone', 'Data de entrada na espera'],
     rows: waitlist.map(registration => [
       registration.wait_position,
-      registration.person.name,
+      eventDisplayName(registration.person.name),
       registration.person.phone,
       new Date(registration.created_at)
     ]),
